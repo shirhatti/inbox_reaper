@@ -25,6 +25,9 @@ from .state import Decision
 from .timeutil import utcnow
 
 COMBINER_VERSION = 1
+# Mail with any of these features is never deleted on the combiner's score
+# alone: a person may have written it, and the AI should read it first
+NEVER_DELETE_ALONE = ("sender.person",)
 
 
 class TrainingExample(BaseModel):
@@ -61,6 +64,8 @@ class Combiner(BaseModel):
         """(decision, P(delete)); decision is None when contested."""
         p = self.probability(features)
         if p >= self.delete_threshold:
+            if any(features.get(f) for f in NEVER_DELETE_ALONE):
+                return None, p  # the AI reads it first
             return Decision.DELETE, p
         if p <= self.keep_threshold:
             return Decision.KEEP, p

@@ -169,3 +169,10 @@ class TestHandLabelsStayStrict:
         assert both.metrics["deletes_caught"] / both.metrics["delete_examples"] > (
             alone.metrics["deletes_caught"] / alone.metrics["delete_examples"]
         )
+
+
+def test_person_mail_is_never_deleted_on_the_score_alone():
+    model = train(synthetic_examples()).model_copy(update={"delete_threshold": 0.5})
+    sure_delete = {"bulk": 1.0, "personal": 0.0, "noise": 0.5}
+    assert model.decide(sure_delete)[0] == Decision.DELETE
+    assert model.decide({**sure_delete, "sender.person": 1.0})[0] is None
