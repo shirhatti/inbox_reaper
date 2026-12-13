@@ -6,6 +6,7 @@ pure functional programming patterns.
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -86,6 +87,11 @@ class Config(BaseModel):
     # Emails per batched MLX call; past ~16 a batch gets slower per email
     concurrent_ai_limit: int = 8
     model_name: str = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+    # "mlx" runs model_name locally; "claude" sends undecided emails (subject,
+    # sender, body preview) to the Anthropic API instead
+    ai_backend: Literal["mlx", "claude"] = "mlx"
+    claude_model: str = "claude-opus-5-5"
+    claude_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
 
     # Email settings
     email: str = ""

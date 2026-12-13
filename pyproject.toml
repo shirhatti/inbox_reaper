@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "aioimaplib>=2.0.3",
+    "anthropic>=2.20.0",
     "authlib>=1.9.1",
     "click>=8.5.0",
     "keyring>=25.7.0",

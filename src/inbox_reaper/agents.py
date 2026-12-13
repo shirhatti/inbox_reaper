@@ -1,7 +1,8 @@
 """Agent functions for email classification.
 
 Each check is a pure function (email, config) -> EmailDecision | None; the AI
-classifier is the one function with a side effect (MLX inference).
+classifier is the one function with a side effect (MLX inference, or a
+Claude API request with ``ai_backend='claude'``).
 """
 
 import json
@@ -11,6 +12,7 @@ from email.utils import parseaddr
 
 from pydantic import BaseModel, Field
 
+from . import claude_backend
 from .mlx_backend import generate_text, generate_text_batch
 from .state import (
     Config,
@@ -344,19 +346,12 @@ def _ai_keep(email: Email) -> EmailDecision:
     )
 
 
-def ai_decision(email: Email, response: str, config: Config) -> EmailDecision:
-    """Turn a model response into a decision; unparseable output keeps."""
-    try:
-        classification = parse_ai_response(response)
-    except Exception as e:
-        # Malformed model output is expected occasionally; log without traceback
-        logger.error(  # noqa: TRY400
-            "MLX classification failed for email %s: %s", email.uid, e
-        )
+def decision_from_classification(
+    email: Email, classification: AIClassificationResponse | None, config: Config
+) -> EmailDecision:
+    """Delete only when marked marketing at or above the confidence threshold."""
+    if classification is None:
         return _ai_keep(email)
-
-    # Only delete if marked as marketing AND confidence >= threshold
-    # Otherwise, keep (safe default for low confidence)
     if (
         classification.is_marketing
         and classification.confidence >= config.ai_confidence_threshold
@@ -373,8 +368,43 @@ def ai_decision(email: Email, response: str, config: Config) -> EmailDecision:
     )
 
 
+def ai_decision(email: Email, response: str, config: Config) -> EmailDecision:
+    """Turn a model's text response into a decision; unparseable output keeps."""
+    try:
+        classification = parse_ai_response(response)
+    except Exception as e:
+        # Malformed model output is expected occasionally; log without traceback
+        logger.error(  # noqa: TRY400
+            "AI classification failed for email %s: %s", email.uid, e
+        )
+        return _ai_keep(email)
+    return decision_from_classification(email, classification, config)
+
+
+def _classify_with_claude(
+    emails: list[Email], config: Config, signals: list[str]
+) -> list[EmailDecision]:
+    results = claude_backend.classify_many(
+        [ai_messages(email, sig) for email, sig in zip(emails, signals, strict=True)],
+        model=config.claude_model,
+        effort=config.claude_effort,
+    )
+    decisions = []
+    for email, result in zip(emails, results, strict=True):
+        if isinstance(result, Exception):
+            logger.error(
+                "Claude classification failed for email %s: %s", email.uid, result
+            )
+            decisions.append(_ai_keep(email))
+        else:
+            decisions.append(decision_from_classification(email, result, config))
+    return decisions
+
+
 def classify_with_ai(email: Email, config: Config, signals: str = "") -> EmailDecision:
-    """Classify one email with the MLX model; KEEP on any failure."""
+    """Classify one email with the configured AI backend; KEEP on any failure."""
+    if config.ai_backend == "claude":
+        return _classify_with_claude([email], config, [signals])[0]
     try:
         response = generate_text(
             model_name=config.model_name,
@@ -392,24 +422,26 @@ def classify_with_ai(email: Email, config: Config, signals: str = "") -> EmailDe
 def classify_batch_with_ai(
     emails: list[Email], config: Config, signals: list[str] | None = None
 ) -> list[EmailDecision]:
-    """Classify several emails in one batched MLX call, in input order.
+    """Classify several emails at once, in input order.
 
-    Batching amortizes decoding across emails. If the whole call fails every
-    email is kept; a single unparseable response keeps just that email.
+    MLX decodes them in one batched call (if that call fails every email is
+    kept); Claude classifies them in concurrent requests. A single failed or
+    unparseable answer keeps just that email.
     """
     if not emails:
         return []
+    signals = signals or [""] * len(emails)
+    if config.ai_backend == "claude":
+        return _classify_with_claude(emails, config, signals)
     if len(emails) == 1:
         # Plain generation is ~10% faster than a batch of one
-        return [classify_with_ai(emails[0], config, signals[0] if signals else "")]
+        return [classify_with_ai(emails[0], config, signals[0])]
     try:
         responses = generate_text_batch(
             model_name=config.model_name,
             messages_list=[
                 ai_messages(email, sig)
-                for email, sig in zip(
-                    emails, signals or [""] * len(emails), strict=True
-                )
+                for email, sig in zip(emails, signals, strict=True)
             ],
             max_tokens=AI_MAX_TOKENS,
         )

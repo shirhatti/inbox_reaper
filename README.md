@@ -2,8 +2,9 @@
 
 Cleans an IMAP inbox (Gmail or Outlook) on your Mac. Each email is checked by
 deterministic rules, then by a small model trained on your own labels, then,
-if still undecided, by a local MLX language model. Nothing leaves your
-machine except the IMAP connection itself.
+if still undecided, by a language model: a local MLX model by default, or
+Claude through the Anthropic API (`--ai-backend claude`). With the local
+model nothing leaves your machine except the IMAP connection itself.
 
 **Precision comes first.** Deleting an important email is unforgivable;
 leaving junk behind is harmless. So:
@@ -85,7 +86,9 @@ Safety:
 - A delete is refused if the INBOX was renumbered (UIDVALIDITY changed) since
   the dry run, because a UID might then name a different email.
 - The pipeline re-checks every marked email before it is deleted.
-- The AI is off unless you pass `--ai`, so undecided mail is kept.
+- The AI is off unless you pass `--ai`, so undecided mail is kept. Add
+  `--ai-backend claude` to use Claude instead of the local model (see
+  [Using Claude](#using-claude-instead-of-the-local-model)).
 - The server listens on 127.0.0.1 only, and every request needs a per-run
   token from the page. Other websites can't read your mail or trigger deletes.
 
@@ -95,6 +98,30 @@ moves both), so you can stop and resume any time; a dry run cut
 off by stopping the server is discarded, and an interrupted delete returns to
 review. Your marks on the page are saved in the browser until you delete or
 discard the batch.
+
+## Using Claude instead of the local model
+
+```bash
+uv run inbox-reaper set-claude-key     # hidden prompt; stored in the keychain
+uv run inbox-reaper serve --email you@outlook.com --ai --ai-backend claude
+```
+
+`--ai-backend claude` works with `serve`, `process` and `learn`, or set
+`ai_backend: claude` in a config file. `ANTHROPIC_API_KEY`, if set, takes
+precedence over the stored key; `inbox-reaper delete-claude-key` removes it.
+
+- **What is sent:** for each email nothing else decides, its subject, sender,
+  a body preview (HTML stripped, URLs reduced to their domain) and the
+  automated checks' summary go to the Anthropic API. Mail decided by the
+  filters, rules or combiner is never sent.
+- **Model:** `claude-opus-5-5` at low effort by default; `--claude-model`
+  picks another (e.g. `claude-haiku-5-5`, much cheaper per email).
+- **Safety is unchanged:** Claude returns a structured verdict and
+  confidence; an email is proposed for deletion only at or above
+  `ai_confidence_threshold`. A refusal, a cut-off answer or an API error
+  keeps the email.
+- Each batch of `--concurrent-limit` emails is sent as concurrent requests,
+  and nothing is loaded into memory locally.
 
 ## How an email is decided
 
@@ -117,8 +144,8 @@ one is classified. For each email, the first step that decides wins:
    shipping notices are kept. Marketing signals (unsubscribe footers, "view in
    browser") never delete on their own, because bank alerts and statements
    carry them too.
-5. **AI:** the local MLX model (Llama 3.2 3B by default) decides whatever is
-   left. Waiting emails are grouped into one batched call of up to
+5. **AI:** the local MLX model (Llama 3.2 3B by default), or Claude with
+   `--ai-backend claude`, decides whatever is left. Waiting emails are grouped into one batched call of up to
    `--concurrent-limit` emails, and the model never runs twice at once.
 
 Deletes are buffered and sent `--batch-size` at a time. There is no resume
@@ -311,6 +338,7 @@ See `config.example.yaml` for every option.
 | `test EMAIL` | Check the IMAP connection |
 | `diagnose EMAIL [--refresh]` | Inspect the stored token, optionally test a refresh |
 | `download-model [--model]` | Download the MLX model |
+| `set-claude-key`, `delete-claude-key` | Store or remove the Anthropic API key (keychain) for `--ai-backend claude` |
 | `serve` | The review app: dry-run, review and delete in batches from a local web page |
 | `process` | Classify the INBOX and delete (dry run by default) |
 | `learn` | Read-only: classify and write sender/domain rules |
@@ -339,6 +367,8 @@ See `config.example.yaml` for every option.
 | `--rules FILE` | | Rules from `learn` |
 | `--combiner FILE` | | Combiner from `train` |
 | `--history FILE` | | Mailbox history for a combiner trained with one (created if missing, then updated) |
+| `--ai-backend [mlx\|claude]` | mlx | Run the AI locally, or with Claude via the Anthropic API |
+| `--claude-model TEXT` | claude-opus-5-5 | Claude model for `--ai-backend claude` |
 | `--ai/--no-ai` | on | `--no-ai` keeps whatever the filters and combiner don't confidently decide, without loading the model |
 | `--report FILE` | | Write every decision (uid, date, sender, subject, outcome, reason) as JSONL |
 | `--only-uids FILE` | | Process only these UIDs: one per line, or a `--report` file's delete rows |

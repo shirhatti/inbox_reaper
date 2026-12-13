@@ -75,6 +75,41 @@ def build_config(
         raise click.Abort from e
 
 
+def ai_backend_options(f):
+    """--ai-backend and --claude-model, shared by the commands that run the AI."""
+    f = click.option(
+        "--claude-model",
+        default=None,
+        help="Claude model for --ai-backend claude (default: claude-opus-5-5)",
+    )(f)
+    return click.option(
+        "--ai-backend",
+        type=click.Choice(["mlx", "claude"]),
+        default=None,
+        help="Where the AI runs: mlx (local, the default) or claude (sends "
+        "undecided emails to the Anthropic API)",
+    )(f)
+
+
+def check_ai_backend(config: Config, use_ai: bool) -> None:
+    """Fail early when the Claude backend is chosen but has no API key."""
+    if not use_ai or config.ai_backend != "claude":
+        return
+    from .claude_backend import get_api_key  # noqa: PLC0415
+
+    if not get_api_key():
+        click.echo(
+            "Error: --ai-backend claude needs an Anthropic API key. Run "
+            "'inbox-reaper set-claude-key' or set ANTHROPIC_API_KEY.",
+            err=True,
+        )
+        raise click.Abort
+    click.echo(
+        f"AI: Claude ({config.claude_model}, effort {config.claude_effort}); "
+        "undecided emails are sent to the Anthropic API"
+    )
+
+
 @cli.command()
 @click.option(
     "--config",
@@ -162,6 +197,7 @@ def build_config(
     type=click.Path(dir_okay=False),
     help="Write every decision (uid, date, sender, subject, outcome) as JSONL",
 )
+@ai_backend_options
 def process(
     config: str | None,
     model: str | None,
@@ -178,6 +214,8 @@ def process(
     use_ai: bool | None,
     only_uids_path: str | None,
     report_path: str | None,
+    ai_backend: str | None,
+    claude_model: str | None,
 ):
     """Process emails through the classification pipeline with LangGraph.
 
@@ -191,7 +229,7 @@ def process(
         inbox-reaper process --email user@example.com --max-emails 10
         inbox-reaper process --email user@example.com --rules rules.json
     """
-    click.echo("Inbox Reaper - Email Classification System (MLX)")
+    click.echo("Inbox Reaper - Email Classification System")
     click.echo("=" * 60)
 
     cli_args = {
@@ -209,11 +247,17 @@ def process(
         "use_ai": use_ai,
         "only_uids_path": only_uids_path,
         "report_path": report_path,
+        "ai_backend": ai_backend,
+        "claude_model": claude_model,
     }
     config_obj = build_config(config, cli_args)
+    check_ai_backend(config_obj, config_obj.use_ai)
 
     click.echo("\nConfiguration:")
-    click.echo(f"  MLX Model: {config_obj.model_name}")
+    if config_obj.ai_backend == "claude":
+        click.echo(f"  AI model: {config_obj.claude_model} (Claude API)")
+    else:
+        click.echo(f"  AI model: {config_obj.model_name} (MLX, local)")
     click.echo(f"  Batch size: {config_obj.batch_size}")
     click.echo(f"  Concurrent limit: {config_obj.concurrent_ai_limit}")
     click.echo(f"  Dry run: {config_obj.dry_run}")
@@ -288,6 +332,7 @@ def process(
     help="Where batch reports are kept (default: ~/.inbox-reaper/<email>/review)",
 )
 @click.option("--no-browser", is_flag=True, help="Don't open the page automatically")
+@ai_backend_options
 def serve(
     config,
     email,
@@ -299,6 +344,8 @@ def serve(
     port,
     state_dir,
     no_browser,
+    ai_backend,
+    claude_model,
 ):
     """Review and delete in batches from a web page on this machine.
 
@@ -320,8 +367,11 @@ def serve(
             "rules_path": rules_path,
             "history_path": history_path,
             "use_ai": use_ai,
+            "ai_backend": ai_backend,
+            "claude_model": claude_model,
         },
     )
+    check_ai_backend(config_obj, config_obj.use_ai)
     run_server(
         config_obj,
         state_dir=Path(state_dir) if state_dir else None,
@@ -370,6 +420,7 @@ def serve(
 )
 @click.option("--keywords", multiple=True, help="Critical keywords (KEEP)")
 @click.option("--whitelist-domain", multiple=True, help="Whitelisted domains (KEEP)")
+@ai_backend_options
 def learn(
     config: str | None,
     email: str | None,
@@ -381,6 +432,8 @@ def learn(
     ai: bool,
     keywords: tuple,
     whitelist_domain: tuple,
+    ai_backend: str | None,
+    claude_model: str | None,
 ):
     """Learn deterministic sender/domain rules without changing the mailbox.
 
@@ -404,8 +457,11 @@ def learn(
             "max_emails": max_emails,
             "keywords": list(keywords) if keywords else None,
             "whitelist_domains": list(whitelist_domain) if whitelist_domain else None,
+            "ai_backend": ai_backend,
+            "claude_model": claude_model,
         },
     )
+    check_ai_backend(config_obj, ai)
 
     click.echo(f"Learning rules from {config_obj.email} (read-only)...")
     rule_set = asyncio.run(
@@ -432,6 +488,31 @@ def learn(
     if len(rule_set.rules) > 15:
         click.echo(f"  ... and {len(rule_set.rules) - 15} more")
     click.echo(f"\nReview {output}, then run: inbox-reaper process --rules {output}")
+
+
+@cli.command("set-claude-key")
+def set_claude_key():
+    """Store an Anthropic API key in the system keychain for --ai-backend claude.
+
+    The key is read with hidden input. ANTHROPIC_API_KEY, if set, takes
+    precedence over the stored key.
+    """
+    from .claude_backend import set_api_key  # noqa: PLC0415
+
+    key = click.prompt("Anthropic API key", hide_input=True).strip()
+    if not key:
+        raise click.Abort
+    set_api_key(key)
+    click.echo("Stored in the system keychain.")
+
+
+@cli.command("delete-claude-key")
+def delete_claude_key():
+    """Remove the stored Anthropic API key from the system keychain."""
+    from .claude_backend import delete_api_key  # noqa: PLC0415
+
+    delete_api_key()
+    click.echo("Removed the stored Anthropic API key (if there was one).")
 
 
 @cli.command()
