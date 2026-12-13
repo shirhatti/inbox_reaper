@@ -1,8 +1,8 @@
 """Agent functions for email classification.
 
 Each check is a pure function (email, config) -> EmailDecision | None; the AI
-classifier is the one function with a side effect (MLX inference, or a
-Claude API request with ``ai_backend='claude'``).
+classifier is the one function with a side effect (MLX inference and/or
+Claude API requests, by ``Config.ai_backend``).
 """
 
 import json
@@ -13,6 +13,7 @@ from email.utils import parseaddr
 from pydantic import BaseModel, Field
 
 from . import claude_backend
+from .ai_cache import cache_for, verdict_key
 from .mlx_backend import generate_text, generate_text_batch
 from .state import (
     Config,
@@ -336,22 +337,34 @@ Output format: {{"is_marketing": true, "confidence": 0.95}}""",
     ]
 
 
-def _ai_keep(email: Email) -> EmailDecision:
+def _ai_keep(email: Email, model: str | None = None) -> EmailDecision:
     """Safe default when the model fails or its output can't be parsed."""
     return EmailDecision(
         email=email,
         decision=Decision.KEEP,
         reason=FilterReason.AI_CLASSIFIED,
         confidence=0.0,
+        ai_model=model,
     )
 
 
+# Label of the local MLX model in cascades and reports
+LOCAL_MODEL = "local"
+
+# One model's verdicts for a list of emails, in order: a classification, or
+# None / an exception when it gave no usable answer
+Verdicts = list["AIClassificationResponse | Exception | None"]
+
+
 def decision_from_classification(
-    email: Email, classification: AIClassificationResponse | None, config: Config
+    email: Email,
+    classification: AIClassificationResponse | None,
+    config: Config,
+    model: str | None = None,
 ) -> EmailDecision:
     """Delete only when marked marketing at or above the confidence threshold."""
     if classification is None:
-        return _ai_keep(email)
+        return _ai_keep(email, model)
     if (
         classification.is_marketing
         and classification.confidence >= config.ai_confidence_threshold
@@ -365,6 +378,7 @@ def decision_from_classification(
         decision=decision,
         reason=FilterReason.AI_CLASSIFIED,
         confidence=classification.confidence,
+        ai_model=model,
     )
 
 
@@ -381,76 +395,155 @@ def ai_decision(email: Email, response: str, config: Config) -> EmailDecision:
     return decision_from_classification(email, classification, config)
 
 
-def _classify_with_claude(
+def _local_verdicts(
     emails: list[Email], config: Config, signals: list[str]
-) -> list[EmailDecision]:
-    results = claude_backend.classify_many(
-        [ai_messages(email, sig) for email, sig in zip(emails, signals, strict=True)],
-        model=config.claude_model,
-        effort=config.claude_effort,
-    )
-    decisions = []
-    for email, result in zip(emails, results, strict=True):
-        if isinstance(result, Exception):
-            logger.error(
-                "Claude classification failed for email %s: %s", email.uid, result
-            )
-            decisions.append(_ai_keep(email))
-        else:
-            decisions.append(decision_from_classification(email, result, config))
-    return decisions
-
-
-def classify_with_ai(email: Email, config: Config, signals: str = "") -> EmailDecision:
-    """Classify one email with the configured AI backend; KEEP on any failure."""
-    if config.ai_backend == "claude":
-        return _classify_with_claude([email], config, [signals])[0]
+) -> Verdicts:
+    """The MLX model's verdicts; a failed call fails every email."""
+    messages = [ai_messages(e, sig) for e, sig in zip(emails, signals, strict=True)]
     try:
-        response = generate_text(
-            model_name=config.model_name,
-            messages=ai_messages(email, signals),
-            max_tokens=AI_MAX_TOKENS,
-        )
+        if len(messages) == 1:  # plain generation is ~10% faster than a batch
+            responses = [generate_text(config.model_name, messages[0], AI_MAX_TOKENS)]
+        else:
+            responses = generate_text_batch(
+                model_name=config.model_name,
+                messages_list=messages,
+                max_tokens=AI_MAX_TOKENS,
+            )
     except Exception as e:
         logger.error(  # noqa: TRY400
-            "MLX classification failed for email %s: %s", email.uid, e
+            "MLX classification failed for %s emails: %s", len(emails), e
         )
-        return _ai_keep(email)
-    return ai_decision(email, response, config)
+        return [e] * len(emails)
+    verdicts: Verdicts = []
+    for email, response in zip(emails, responses, strict=True):
+        try:
+            verdicts.append(parse_ai_response(response))
+        except Exception as e:
+            logger.error(  # noqa: TRY400
+                "MLX classification failed for email %s: %s", email.uid, e
+            )
+            verdicts.append(e)
+    return verdicts
+
+
+def _uncached_verdicts(
+    model: str, emails: list[Email], config: Config, signals: list[str]
+) -> Verdicts:
+    """Ask ``model``: LOCAL_MODEL (MLX) or a Claude model ID."""
+    if model == LOCAL_MODEL:
+        return _local_verdicts(emails, config, signals)
+    verdicts = claude_backend.classify_many(
+        [ai_messages(e, sig) for e, sig in zip(emails, signals, strict=True)],
+        model=model,
+        effort=config.claude_effort,
+    )
+    for email, verdict in zip(emails, verdicts, strict=True):
+        if isinstance(verdict, Exception):
+            logger.error(
+                "Claude (%s) classification failed for email %s: %s",
+                model,
+                email.uid,
+                verdict,
+            )
+    return verdicts
+
+
+def _verdicts(
+    model: str, emails: list[Email], config: Config, signals: list[str]
+) -> Verdicts:
+    """Verdicts from ``model``, reusing cached ones (``config.ai_cache_path``)
+    and caching each new answer as soon as it arrives."""
+    cache = cache_for(config.ai_cache_path)
+    if cache is None:
+        return _uncached_verdicts(model, emails, config, signals)
+    if model == LOCAL_MODEL:
+        model_id, effort = f"mlx:{config.model_name}", None
+    else:
+        model_id, effort = model, config.claude_effort
+    keys = [
+        verdict_key(model_id, effort, ai_messages(e, sig))
+        for e, sig in zip(emails, signals, strict=True)
+    ]
+    verdicts: Verdicts = [None] * len(emails)
+    missing = []
+    for i, key in enumerate(keys):
+        if (hit := cache.get(key)) is not None:
+            verdicts[i] = AIClassificationResponse(**hit)
+        else:
+            missing.append(i)
+    if missing:
+        fresh = _uncached_verdicts(
+            model, [emails[i] for i in missing], config, [signals[i] for i in missing]
+        )
+        for i, verdict in zip(missing, fresh, strict=True):
+            verdicts[i] = verdict
+            if isinstance(verdict, AIClassificationResponse):
+                cache.put(keys[i], verdict.is_marketing, verdict.confidence)
+    if len(missing) < len(emails):
+        logger.info(
+            "%s: %s of %s verdicts from the cache",
+            model,
+            len(emails) - len(missing),
+            len(emails),
+        )
+    return verdicts
+
+
+def ai_models(config: Config) -> list[str]:
+    """The models asked in turn: one, or the cascade's models."""
+    if config.ai_backend == "cascade":
+        return list(config.cascade_models)
+    if config.ai_backend == "claude":
+        return [config.claude_model]
+    return [LOCAL_MODEL]
 
 
 def classify_batch_with_ai(
     emails: list[Email], config: Config, signals: list[str] | None = None
 ) -> list[EmailDecision]:
-    """Classify several emails at once, in input order.
+    """Classify several emails, in input order.
 
-    MLX decodes them in one batched call (if that call fails every email is
-    kept); Claude classifies them in concurrent requests. A single failed or
-    unparseable answer keeps just that email.
+    With one model (``mlx`` or ``claude``) its answer decides; a failed or
+    unusable answer keeps the email. A ``cascade`` asks its models in turn:
+    an email is settled by the first model that answers with confidence at
+    or above ``escalate_below`` (either way), and passed to the next model
+    otherwise, including when a model fails. The last model always decides,
+    by the usual rule; if it fails too, the email is kept.
     """
     if not emails:
         return []
     signals = signals or [""] * len(emails)
-    if config.ai_backend == "claude":
-        return _classify_with_claude(emails, config, signals)
-    if len(emails) == 1:
-        # Plain generation is ~10% faster than a batch of one
-        return [classify_with_ai(emails[0], config, signals[0])]
-    try:
-        responses = generate_text_batch(
-            model_name=config.model_name,
-            messages_list=[
-                ai_messages(email, sig)
-                for email, sig in zip(emails, signals, strict=True)
-            ],
-            max_tokens=AI_MAX_TOKENS,
+    models = ai_models(config)
+    decided: dict[int, EmailDecision] = {}
+    pending = list(range(len(emails)))
+    for step, model in enumerate(models):
+        last = step == len(models) - 1
+        verdicts = _verdicts(
+            model, [emails[i] for i in pending], config, [signals[i] for i in pending]
         )
-    except Exception as e:
-        logger.error(  # noqa: TRY400
-            "MLX batch classification failed for %s emails: %s", len(emails), e
-        )
-        return [_ai_keep(email) for email in emails]
-    return [
-        ai_decision(email, response, config)
-        for email, response in zip(emails, responses, strict=True)
-    ]
+        still: list[int] = []
+        for i, verdict in zip(pending, verdicts, strict=True):
+            usable = verdict if isinstance(verdict, AIClassificationResponse) else None
+            if last or (usable and usable.confidence >= config.escalate_below):
+                decided[i] = decision_from_classification(
+                    emails[i], usable, config, model
+                )
+            else:
+                still.append(i)
+        if still and not last:
+            logger.info(
+                "%s unsure of %s of %s emails; asking %s",
+                model,
+                len(still),
+                len(pending),
+                models[step + 1],
+            )
+        pending = still
+        if not pending:
+            break
+    return [decided[i] for i in range(len(emails))]
+
+
+def classify_with_ai(email: Email, config: Config, signals: str = "") -> EmailDecision:
+    """Classify one email with the configured AI; KEEP on any failure."""
+    return classify_batch_with_ai([email], config, [signals])[0]

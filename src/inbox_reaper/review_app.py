@@ -284,10 +284,16 @@ class Survey:
     remaining_after: int  # unreviewed UIDs after this batch
 
 
+# Called with running counts while a dry run goes (see run_streaming_pipeline)
+Progress = Callable[[dict[str, Any]], None]
+
+
 class MailOps(Protocol):
     async def survey(self, after_uid: int, size: int) -> Survey: ...
     async def inbox(self) -> tuple[str | None, set[str]]: ...
-    async def dry_run(self, uids_path: Path, report_path: Path) -> None: ...
+    async def dry_run(
+        self, uids_path: Path, report_path: Path, progress: Progress | None = None
+    ) -> None: ...
     async def delete(self, uids_path: Path, report_path: Path) -> None: ...
     async def sample(self, count: int, seed: int, exclude: set[str]) -> list[Email]: ...
     def set_combiner(self, path: Path) -> None: ...
@@ -320,7 +326,14 @@ class IMAPOps:
         validity, uids = await self._uids()
         return validity, {str(u) for u in uids}
 
-    async def _run(self, uids_path: Path, report_path: Path, *, dry_run: bool) -> None:
+    async def _run(
+        self,
+        uids_path: Path,
+        report_path: Path,
+        *,
+        dry_run: bool,
+        progress: Progress | None = None,
+    ) -> None:
         from .langgraph_streaming import run_streaming_pipeline  # noqa: PLC0415
 
         await run_streaming_pipeline(
@@ -331,11 +344,14 @@ class IMAPOps:
                     "report_path": str(report_path),
                     "max_emails": None,
                 }
-            )
+            ),
+            progress,
         )
 
-    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
-        await self._run(uids_path, report_path, dry_run=True)
+    async def dry_run(
+        self, uids_path: Path, report_path: Path, progress: Progress | None = None
+    ) -> None:
+        await self._run(uids_path, report_path, dry_run=True, progress=progress)
 
     async def delete(self, uids_path: Path, report_path: Path) -> None:
         await self._run(uids_path, report_path, dry_run=False)
@@ -370,6 +386,18 @@ class Job:
     message: str = ""
     error: str | None = None
     started_at: datetime = field(default_factory=utcnow)
+    # Dry runs: running counts (processed, total, deleted, rate, deletes)
+    progress: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "batch_id": self.batch_id,
+            "running": self.running,
+            "message": self.message,
+            "error": self.error,
+            "progress": self.progress,
+        }
 
 
 class ReviewService:
@@ -527,7 +555,12 @@ class ReviewService:
             batch.remaining_after = survey.remaining_after
             self.store.save()
         job.message = f"dry run of {len(survey.uids)} emails"
-        await self.ops.dry_run(uids_path, directory / "report.jsonl")
+        total = len(survey.uids)
+
+        def progress(counts: dict[str, Any]) -> None:
+            job.progress = {**counts, "total": total}
+
+        await self.ops.dry_run(uids_path, directory / "report.jsonl", progress)
         rows = self.store.report_rows(batch.id)
         with self.store.lock:
             if batch.status != BatchStatus.DRY_RUN:
@@ -772,22 +805,15 @@ class ReviewService:
                     "enabled": self.prefetch,
                     "running": bool(self.prefetch_job and self.prefetch_job.running),
                     "error": self.prefetch_job.error if self.prefetch_job else None,
+                    "progress": (
+                        self.prefetch_job.progress if self.prefetch_job else None
+                    ),
                 },
                 "cursor": state.cursor,
                 "totals": self.store.totals(),
                 "training": self.training.summary(),
                 "combiner_active": bool(self.combiner_path),
-                "job": (
-                    {
-                        "kind": self.job.kind,
-                        "batch_id": self.job.batch_id,
-                        "running": self.job.running,
-                        "message": self.job.message,
-                        "error": self.job.error,
-                    }
-                    if self.job
-                    else None
-                ),
+                "job": self.job.as_dict() if self.job else None,
             }
 
 
@@ -978,6 +1004,7 @@ def serve(
     prefetch: bool = True,
 ) -> None:
     """Run the review app until interrupted."""
+    from .agents import ai_models  # noqa: PLC0415
     from .labeling import CATEGORIES  # noqa: PLC0415
 
     store = ReviewStore(state_dir or default_state_dir(config.email), config.email)
@@ -999,6 +1026,7 @@ def serve(
         "prefetch": prefetch,
         "ai": config.use_ai,
         "ai_backend": config.ai_backend if config.use_ai else None,
+        "ai_models": ai_models(config) if config.use_ai else [],
         "categories": list(CATEGORIES),
     }
     server = ReviewServer(service, settings, port)

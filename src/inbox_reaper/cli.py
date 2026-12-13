@@ -63,6 +63,14 @@ def build_config(
     # Merge configurations (CLI args take precedence)
     merged_config = merge_config_with_cli_args(file_config, cli_args)
 
+    # AI verdicts are cached per account unless a path is given
+    if merged_config.get("email") and not merged_config.get("ai_cache_path"):
+        from .review_app import account_dir  # noqa: PLC0415
+
+        merged_config["ai_cache_path"] = str(
+            account_dir(merged_config["email"]) / "ai-cache.jsonl"
+        )
+
     # Validate required fields
     if require_email and not merged_config.get("email"):
         click.echo("Error: --email is required (or must be in config file)", err=True)
@@ -76,7 +84,21 @@ def build_config(
 
 
 def ai_backend_options(f):
-    """--ai-backend and --claude-model, shared by the commands that run the AI."""
+    """AI backend options, shared by the commands that run the AI."""
+    f = click.option(
+        "--escalate-below",
+        type=click.FloatRange(0.0, 1.0),
+        default=None,
+        help="Cascade: a model settles an email only at or above this "
+        "confidence; below it, the next model is asked (default: 0.9)",
+    )(f)
+    f = click.option(
+        "--cascade-model",
+        "cascade_models",
+        multiple=True,
+        help="Cascade models in order, repeatable: 'local' (MLX) or a Claude "
+        "model ID (default: local, claude-sonnet-5-5, claude-opus-5-5)",
+    )(f)
     f = click.option(
         "--claude-model",
         default=None,
@@ -84,30 +106,57 @@ def ai_backend_options(f):
     )(f)
     return click.option(
         "--ai-backend",
-        type=click.Choice(["mlx", "claude"]),
+        type=click.Choice(["mlx", "claude", "cascade"]),
         default=None,
-        help="Where the AI runs: mlx (local, the default) or claude (sends "
-        "undecided emails to the Anthropic API)",
+        help="Where the AI runs: mlx (local, the default), claude (sends "
+        "undecided emails to the Anthropic API), or cascade (local model, "
+        "then Claude models for what it's unsure of)",
     )(f)
 
 
+def ai_cli_args(
+    ai_backend: str | None,
+    claude_model: str | None,
+    cascade_models: tuple[str, ...],
+    escalate_below: float | None,
+) -> dict[str, Any]:
+    return {
+        "ai_backend": ai_backend,
+        "claude_model": claude_model,
+        "cascade_models": list(cascade_models) or None,
+        "escalate_below": escalate_below,
+    }
+
+
 def check_ai_backend(config: Config, use_ai: bool) -> None:
-    """Fail early when the Claude backend is chosen but has no API key."""
-    if not use_ai or config.ai_backend != "claude":
+    """Fail early when a Claude model is configured but there is no API key."""
+    if not use_ai or config.ai_backend == "mlx":
         return
+    from .agents import LOCAL_MODEL, ai_models  # noqa: PLC0415
     from .claude_backend import get_api_key  # noqa: PLC0415
 
-    if not get_api_key():
+    models = ai_models(config)
+    if any(m != LOCAL_MODEL for m in models) and not get_api_key():
         click.echo(
-            "Error: --ai-backend claude needs an Anthropic API key. Run "
-            "'inbox-reaper set-claude-key' or set ANTHROPIC_API_KEY.",
+            f"Error: --ai-backend {config.ai_backend} needs an Anthropic API key. "
+            "Run 'inbox-reaper set-claude-key' or set ANTHROPIC_API_KEY.",
             err=True,
         )
         raise click.Abort
-    click.echo(
-        f"AI: Claude ({config.claude_model}, effort {config.claude_effort}); "
-        "undecided emails are sent to the Anthropic API"
-    )
+    if config.ai_backend == "cascade":
+        click.echo(
+            f"AI: cascade {' -> '.join(models)} (effort {config.claude_effort}); "
+            f"each model settles what it's at least {config.escalate_below:.0%} "
+            "sure of, the rest goes to the next. Emails reaching a Claude model "
+            "are sent to the Anthropic API"
+        )
+    else:
+        click.echo(
+            f"AI: Claude ({config.claude_model}, effort {config.claude_effort}); "
+            "undecided emails are sent to the Anthropic API"
+        )
+    if config.ai_cache_path:
+        click.echo(f"AI verdicts cached in {config.ai_cache_path}")
 
 
 @cli.command()
@@ -216,6 +265,8 @@ def process(
     report_path: str | None,
     ai_backend: str | None,
     claude_model: str | None,
+    cascade_models: tuple[str, ...],
+    escalate_below: float | None,
 ):
     """Process emails through the classification pipeline with LangGraph.
 
@@ -247,8 +298,7 @@ def process(
         "use_ai": use_ai,
         "only_uids_path": only_uids_path,
         "report_path": report_path,
-        "ai_backend": ai_backend,
-        "claude_model": claude_model,
+        **ai_cli_args(ai_backend, claude_model, cascade_models, escalate_below),
     }
     config_obj = build_config(config, cli_args)
     check_ai_backend(config_obj, config_obj.use_ai)
@@ -256,6 +306,8 @@ def process(
     click.echo("\nConfiguration:")
     if config_obj.ai_backend == "claude":
         click.echo(f"  AI model: {config_obj.claude_model} (Claude API)")
+    elif config_obj.ai_backend == "cascade":
+        click.echo(f"  AI models: {' -> '.join(config_obj.cascade_models)}")
     else:
         click.echo(f"  AI model: {config_obj.model_name} (MLX, local)")
     click.echo(f"  Batch size: {config_obj.batch_size}")
@@ -353,6 +405,8 @@ def serve(
     prefetch,
     ai_backend,
     claude_model,
+    cascade_models,
+    escalate_below,
 ):
     """Review and delete in batches from a web page on this machine.
 
@@ -374,8 +428,7 @@ def serve(
             "rules_path": rules_path,
             "history_path": history_path,
             "use_ai": use_ai,
-            "ai_backend": ai_backend,
-            "claude_model": claude_model,
+            **ai_cli_args(ai_backend, claude_model, cascade_models, escalate_below),
         },
     )
     check_ai_backend(config_obj, config_obj.use_ai)
@@ -442,6 +495,8 @@ def learn(
     whitelist_domain: tuple,
     ai_backend: str | None,
     claude_model: str | None,
+    cascade_models: tuple[str, ...],
+    escalate_below: float | None,
 ):
     """Learn deterministic sender/domain rules without changing the mailbox.
 
@@ -465,8 +520,7 @@ def learn(
             "max_emails": max_emails,
             "keywords": list(keywords) if keywords else None,
             "whitelist_domains": list(whitelist_domain) if whitelist_domain else None,
-            "ai_backend": ai_backend,
-            "claude_model": claude_model,
+            **ai_cli_args(ai_backend, claude_model, cascade_models, escalate_below),
         },
     )
     check_ai_backend(config_obj, ai)

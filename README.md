@@ -131,6 +131,37 @@ precedence over the stored key; `inbox-reaper delete-claude-key` removes it.
 - Each batch of `--concurrent-limit` emails is sent as concurrent requests,
   and nothing is loaded into memory locally.
 
+### Cascade: local model first, Claude for what it's unsure of
+
+```bash
+uv run inbox-reaper serve --email you@outlook.com --ai --ai-backend cascade
+```
+
+Each undecided email goes to the local MLX model first. Any model that is at
+least `--escalate-below` sure (default 0.9, either way) settles the email;
+otherwise it goes to the next model: by default `claude-sonnet-5-5`, then
+`claude-opus-5-5`, which always decides (by the usual delete threshold). A
+model that fails passes the email on; if the last one fails, the email is
+kept. `--cascade-model` (repeatable) changes the models, e.g.
+`--cascade-model local --cascade-model claude-haiku-5-5`. The review page
+labels every AI decision with the model that made it (`AI: claude-sonnet-5-5`),
+so you can review each model's deletes separately.
+
+Models' stated confidence isn't calibrated, the small local model's least of
+all: review the `AI: local` deletes before trusting them, or raise
+`--escalate-below`.
+
+### Nothing is paid for twice
+
+Every AI verdict is saved as it arrives in `~/.inbox-reaper/<email>/ai-cache.jsonl`
+(hashes and verdicts only, no email text), keyed by the model, its effort and
+the exact prompt. A dry run you stop, the next batch, and the re-check before
+a delete all reuse it. A stopped batch's emails are offered again from the
+same place, so restarting picks up where the AI left off at no cost; only a
+changed prompt or signals (say, a retrained combiner) or another model asks
+again. While a dry run goes, the page shows its progress: emails done, rate,
+time left, and proposed deletes so far by reason and model.
+
 ## How an email is decided
 
 `process` streams the INBOX over one IMAP connection, oldest first, fetching

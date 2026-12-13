@@ -47,7 +47,7 @@ class FakeOps:
     async def inbox(self) -> tuple[str | None, set[str]]:
         return self.validity, {str(u) for u in self.uids}
 
-    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
+    async def dry_run(self, uids_path: Path, report_path: Path, progress=None) -> None:
         rows = [
             {
                 "uid": u,
@@ -407,7 +407,7 @@ class UnsubOps(FakeOps):
             "unsubscribe": UNSUB.get(who),
         }
 
-    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
+    async def dry_run(self, uids_path: Path, report_path: Path, progress=None) -> None:
         rows = [
             self.row(u, "delete" if int(u) % 2 == 0 else "keep")
             for u in read_uids(uids_path)
@@ -516,13 +516,13 @@ class GatedOps(FakeOps):
         self.release = threading.Event()
         self.dry_runs = 0
 
-    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
+    async def dry_run(self, uids_path: Path, report_path: Path, progress=None) -> None:
         import asyncio  # noqa: PLC0415
 
         self.dry_runs += 1
         if self.dry_runs > 1:
             await asyncio.to_thread(self.release.wait, 5)
-        await super().dry_run(uids_path, report_path)
+        await super().dry_run(uids_path, report_path, progress)
 
 
 def first_batch(service: ReviewService, size: int = 4):
@@ -647,3 +647,26 @@ class TestPrefetch:
         assert batch.size == 15000
         with pytest.raises(RejectedError, match="between 1 and 50000"):
             service.start_batch(50001)
+
+
+class ProgressOps(FakeOps):
+    async def dry_run(self, uids_path: Path, report_path: Path, progress=None) -> None:
+        progress(
+            {
+                "processed": 2,
+                "deleted": 1,
+                "kept": 1,
+                "errors": 0,
+                "rate": 4.0,
+                "deletes": {"claude-sonnet-5-5": 1},
+            }
+        )
+        await super().dry_run(uids_path, report_path, progress)
+
+
+def test_dry_run_progress_reaches_the_page_state(tmp_path):
+    service = make_service(tmp_path, ProgressOps())
+    ready_batch(service)
+    progress = service.snapshot()["job"]["progress"]
+    assert progress["total"] == 4 and progress["processed"] == 2
+    assert progress["deletes"] == {"claude-sonnet-5-5": 1}

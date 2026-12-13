@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Self, TypedDict
+from typing import Any, NotRequired, Self, TypedDict
 
 import aioimaplib
 from langgraph.graph import END, START, StateGraph
@@ -186,6 +186,7 @@ class StreamingState(TypedDict):
     operation: str  # "process", "delete", "keep", "error"
     decision: str | None
     reason: str | None
+    ai_model: NotRequired[str | None]  # the AI model that decided, if any
     config: Config
     rules: RuleSet | None
     ai: "AIClassifier | None"
@@ -507,6 +508,7 @@ async def process_email_node(state: StreamingState) -> StreamingState:
         "operation": decision_obj.decision.value,
         "decision": decision_obj.decision.value,
         "reason": decision_obj.reason.value,
+        "ai_model": decision_obj.ai_model,
     }
 
 
@@ -522,8 +524,15 @@ def build_streaming_graph() -> CompiledStateGraph:
     return graph.compile()
 
 
-async def run_streaming_pipeline(config: Config):
-    """Run the streaming pipeline."""
+async def run_streaming_pipeline(
+    config: Config, progress: Callable[[dict[str, Any]], None] | None = None
+):
+    """Run the streaming pipeline.
+
+    ``progress``, if given, is called every few emails (and at the end) with
+    running counts: processed, deleted, kept, errors, rate (emails/s) and
+    ``deletes`` (proposed deletes by reason, AI ones by model).
+    """
     graph = build_streaming_graph()
 
     # Load rules up front so a bad file fails before touching the mailbox
@@ -542,8 +551,25 @@ async def run_streaming_pipeline(config: Config):
 
     stats = {"processed": 0, "deleted": 0, "kept": 0, "errors": 0}
     reasons: dict[str, int] = {}
+    deletes_by: dict[str, int] = {}
     report: list[dict[str, object]] = []
     started = time.monotonic()
+
+    def report_progress() -> None:
+        if progress is None:
+            return
+        elapsed = max(time.monotonic() - started, 1e-9)
+        try:
+            progress(
+                {
+                    **stats,
+                    "rate": stats["processed"] / elapsed,
+                    "deletes": dict(deletes_by),
+                }
+            )
+        except Exception:  # progress is cosmetic: never stop the run for it
+            logger.exception("Progress callback failed")
+
     if not config.use_ai:
         print("AI off: emails nothing confidently decides are kept")
 
@@ -596,6 +622,7 @@ async def run_streaming_pipeline(config: Config):
                             "uid": result["email_uid"],
                             "operation": op,
                             "reason": result.get("reason"),
+                            "ai_model": result.get("ai_model"),
                             "date": email.date.isoformat(),
                             "sender": email.sender,
                             "subject": email.subject,
@@ -606,6 +633,8 @@ async def run_streaming_pipeline(config: Config):
                 if op == "delete":
                     await batch_coordinator.add(result["email_uid"])
                     stats["deleted"] += 1
+                    label = result.get("ai_model") or result.get("reason") or "?"
+                    deletes_by[label] = deletes_by.get(label, 0) + 1
                 elif op == "keep":
                     stats["kept"] += 1
                 else:
@@ -616,6 +645,7 @@ async def run_streaming_pipeline(config: Config):
                 if stats["processed"] % 10 == 0:
                     rate = stats["processed"] / (time.monotonic() - started)
                     print(f"Processed {stats['processed']} emails ({rate:.1f}/s)...")
+                    report_progress()
 
             except Exception:
                 logger.exception("Error processing email")
@@ -630,6 +660,7 @@ async def run_streaming_pipeline(config: Config):
 
         # Flush remaining deletes
         await batch_coordinator.flush()
+    report_progress()
 
     if config.report_path:
         _write_report(config.report_path, report)

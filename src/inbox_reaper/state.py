@@ -75,6 +75,8 @@ class EmailDecision(BaseModel):
     decision: Decision
     reason: FilterReason
     confidence: float = 1.0
+    # Which AI model decided ("local" or a Claude model ID), for AI decisions
+    ai_model: str | None = None
     processed_at: datetime = Field(default_factory=utcnow)
 
 
@@ -88,10 +90,20 @@ class Config(BaseModel):
     concurrent_ai_limit: int = 8
     model_name: str = "mlx-community/Llama-3.2-3B-Instruct-4bit"
     # "mlx" runs model_name locally; "claude" sends undecided emails (subject,
-    # sender, body preview) to the Anthropic API instead
-    ai_backend: Literal["mlx", "claude"] = "mlx"
+    # sender, body preview) to the Anthropic API instead; "cascade" asks
+    # cascade_models in turn, passing on what each is unsure of
+    ai_backend: Literal["mlx", "claude", "cascade"] = "mlx"
     claude_model: str = "claude-opus-5-5"
     claude_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
+    # "local" is the MLX model; the others are Claude model IDs
+    cascade_models: list[str] = Field(
+        default_factory=lambda: ["local", "claude-sonnet-5-5", "claude-opus-5-5"]
+    )
+    # A cascade model settles an email only at or above this confidence
+    escalate_below: float = Field(default=0.9, ge=0.0, le=1.0)
+    # AI verdicts cached here (JSONL of hashes and verdicts), so an email is
+    # never paid for twice by the same model; None: no cache
+    ai_cache_path: str | None = None
 
     # Email settings
     email: str = ""

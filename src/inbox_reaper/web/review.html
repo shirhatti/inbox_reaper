@@ -367,6 +367,7 @@ function load(text, name) {
     const d = Date.parse(o.date);
     return Object.assign({}, o, {
       uid: String(o.uid), senderAddr: s.addr, senderName: s.name,
+      reason: o.ai_model ? `AI: ${o.ai_model}` : o.reason,
       ageDays: isNaN(d) ? 99999 : Math.max(0, (now - d) / DAY),
       category: o.category || inferCategory(o.subject || ""), catInferred: !o.category,
     });
@@ -663,7 +664,24 @@ const STATUS = { dry_run: "dry run…", ready: "awaiting review", deleting: "del
 
 const statusLabel = (b) => (b.status === "dry_run" && b.prefetched ? "preparing in background…" : STATUS[b.status]);
 const prefetching = () => !!(STATE && STATE.prefetch && STATE.prefetch.running);
-const aiLabel = () => (BOOT.ai ? `AI on (${BOOT.ai_backend === "claude" ? "Claude" : "local model"})` : "AI off");
+const aiLabel = () => (BOOT.ai ? `AI on (${(BOOT.ai_models || []).map((m) => (m === "local" ? "local model" : m)).join(" → ")})` : "AI off");
+const fmtNum = (n) => Number(n || 0).toLocaleString();
+function fmtDuration(sec) {
+  if (!isFinite(sec) || sec < 0) return "";
+  if (sec < 90) return `${Math.round(sec)}s`;
+  if (sec < 5400) return `${Math.round(sec / 60)} min`;
+  return `${Math.floor(sec / 3600)}h ${Math.round((sec % 3600) / 60)}m`;
+}
+function fmtProgress(p) {
+  if (!p || !p.total) return "";
+  const pct = (100 * p.processed) / p.total;
+  const eta = p.rate > 0 ? (p.total - p.processed) / p.rate : NaN;
+  const by = Object.entries(p.deletes || {}).sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k} ${fmtNum(v)}`).join(", ");
+  return `${fmtNum(p.processed)} of ${fmtNum(p.total)} emails (${pct.toFixed(1)}%) · ${p.rate.toFixed(1)}/s` +
+    (fmtDuration(eta) ? ` · about ${fmtDuration(eta)} left` : "") +
+    ` · ${fmtNum(p.deleted)} proposed deletes so far${by ? ` (${by})` : ""}`;
+}
 
 function renderPrefetch(openBatch) {
   const note = $("prefetch-note");
@@ -671,11 +689,14 @@ function renderPrefetch(openBatch) {
   let text = "", kind = "busy";
   if (openBatch && openBatch.status === "ready" && next) {
     if (next.status === "dry_run") text = `Next: batch ${next.id} is being prepared in the background` +
-      (next.size ? ` (${next.size} emails)` : "") + ". It opens here when you delete or discard this batch.";
+      (STATE.prefetch.progress ? `: ${fmtProgress(STATE.prefetch.progress)}` : next.size ? ` (${next.size} emails)` : "") +
+      ". It opens here when you delete or discard this batch.";
     else if (next.status === "ready") { kind = "ok"; text = `Next: batch ${next.id} is ready (${next.proposed} proposed deletes ` +
       `in ${next.size} emails). It opens as soon as you delete or discard this batch.`; }
   } else if (openBatch && openBatch.status === "dry_run" && openBatch.prefetched) {
-    text = `Batch ${openBatch.id} is being prepared in the background` + (openBatch.size ? ` (${openBatch.size} emails)` : "") + "; it opens here when ready.";
+    text = `Batch ${openBatch.id} is being prepared in the background` +
+      (STATE.prefetch.progress ? `: ${fmtProgress(STATE.prefetch.progress)}` : openBatch.size ? ` (${openBatch.size} emails)` : "") +
+      "; it opens here when ready.";
   } else if (STATE.prefetch && STATE.prefetch.error && !prefetching() && !next) {
     kind = "err"; text = `Preparing the next batch in the background failed: ${STATE.prefetch.error}`;
   }
@@ -747,7 +768,8 @@ async function sync() {
     ? `Batch ${open} is already being prepared.` : open ? `Finish or discard batch ${open} first.` : busy() ? "A job is running." : "";
   $("start-card").classList.toggle("hidden", !!openBatch && openBatch.status === "ready");
   const KIND = { delete: "Delete", dry_run: "Dry run", sample: "Sampling", train: "Training" };
-  if (job && job.running) banner("busy", `${KIND[job.kind]}: ${job.message}…`);
+  if (job && job.running) banner("busy", job.kind === "dry_run" && job.progress
+    ? `Dry run of batch ${job.batch_id}: ${fmtProgress(job.progress)}` : `${KIND[job.kind]}: ${job.message}…`);
   else if (job && job.error) banner("err", `${KIND[job.kind]} failed: ${job.error}`);
   else if (job && job.message) banner("ok",
     job.kind === "delete" ? `Batch ${job.batch_id}: ${job.message}. ` + (
