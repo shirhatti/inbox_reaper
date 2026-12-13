@@ -110,7 +110,12 @@ def generate_text(
 
         # Use chat template for instruct models (much better JSON compliance)
         prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            # Qwen3-style templates think out loud unless told not to; the
+            # answer must fit AI_MAX_TOKENS. Other templates ignore it.
+            enable_thinking=False,
         )
 
         # Note: MLX generate() returns the completion (without the prompt)
@@ -135,7 +140,12 @@ def generate_text(
 def _encode_prompt(tokenizer: Any, messages: list[dict[str, str]]) -> list[int]:
     """Apply the chat template and tokenize, without doubling the BOS token."""
     prompt = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        # Qwen3-style templates think out loud unless told not to; the
+        # answer must fit AI_MAX_TOKENS. Other templates ignore it.
+        enable_thinking=False,
     )
     # Same rule as mlx_lm.generate: only add special tokens if the template
     # didn't already start with BOS

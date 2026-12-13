@@ -182,7 +182,13 @@ class ReviewStore:
         path = self.dir(batch_id) / name
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text().splitlines() if line]
+        out = []
+        for line in path.read_text().splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:  # a running dry run's half-written line
+                continue
+        return out
 
     def save_unsubscribe(self, batch_id: int) -> dict[str, Any]:
         """Unsubscribe list of the emails the batch deleted, saved beside it."""
@@ -510,6 +516,11 @@ class ReviewService:
                 raise
 
         return work
+
+    def resume(self) -> None:
+        """On startup: prepare the next batch if one is under review (a
+        restart interrupts any background dry run)."""
+        self._maybe_prefetch()
 
     def _maybe_prefetch(self) -> None:
         """Dry-run the next batch in the background while the open one is
@@ -1019,6 +1030,7 @@ def serve(
         print(f"Using the combiner trained here: {training.combiner_path}")
     service = ReviewService(store, IMAPOps(config), training, config, prefetch=prefetch)
     service._batch_size = batch_size
+    service.resume()
     settings = {
         "email": config.email,
         "batch_size": batch_size,

@@ -85,9 +85,18 @@ def load_uid_list(path: str) -> set[str]:
     return uids
 
 
-def _write_report(path: str, rows: list[dict[str, object]]) -> None:
-    with Path(path).open("w") as f:
-        f.writelines(json.dumps(row, default=str) + "\n" for row in rows)
+def _start_report(path: str) -> None:
+    Path(path).write_text("")
+
+
+def _append_report(path: str, row: dict[str, object]) -> None:
+    """Append one decision as it is made, so a running dry run can be reviewed.
+
+    All rows are appended from the event loop thread, so lines never
+    interleave; a reader may see a half-written last line and should skip it.
+    """
+    with Path(path).open("a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
 
 
 async def keep_undecided(email: Email, signals: str = "") -> EmailDecision:
@@ -553,6 +562,8 @@ async def run_streaming_pipeline(
     reasons: dict[str, int] = {}
     deletes_by: dict[str, int] = {}
     report: list[dict[str, object]] = []
+    if config.report_path:
+        _start_report(config.report_path)
     started = time.monotonic()
 
     def report_progress() -> None:
@@ -617,19 +628,19 @@ async def run_streaming_pipeline(
                 reasons[key] = reasons.get(key, 0) + 1
                 if config.report_path:
                     email = result["email"]
-                    report.append(
-                        {
-                            "uid": result["email_uid"],
-                            "operation": op,
-                            "reason": result.get("reason"),
-                            "ai_model": result.get("ai_model"),
-                            "date": email.date.isoformat(),
-                            "sender": email.sender,
-                            "subject": email.subject,
-                            # Links for the review app's unsubscribe list
-                            "unsubscribe": report_field(email.unsubscribe),
-                        }
-                    )
+                    row: dict[str, object] = {
+                        "uid": result["email_uid"],
+                        "operation": op,
+                        "reason": result.get("reason"),
+                        "ai_model": result.get("ai_model"),
+                        "date": email.date.isoformat(),
+                        "sender": email.sender,
+                        "subject": email.subject,
+                        # Links for the review app's unsubscribe list
+                        "unsubscribe": report_field(email.unsubscribe),
+                    }
+                    report.append(row)
+                    _append_report(config.report_path, row)
                 if op == "delete":
                     await batch_coordinator.add(result["email_uid"])
                     stats["deleted"] += 1
@@ -663,7 +674,6 @@ async def run_streaming_pipeline(
     report_progress()
 
     if config.report_path:
-        _write_report(config.report_path, report)
         print(f"Report of {len(report)} decisions -> {config.report_path}")
 
     elapsed = time.monotonic() - started

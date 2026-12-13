@@ -670,3 +670,48 @@ def test_dry_run_progress_reaches_the_page_state(tmp_path):
     progress = service.snapshot()["job"]["progress"]
     assert progress["total"] == 4 and progress["processed"] == 2
     assert progress["deletes"] == {"claude-sonnet-5-5": 1}
+
+
+def test_report_rows_skip_a_half_written_line(tmp_path):
+    service = make_service(tmp_path, FakeOps())
+    batch = ready_batch(service)
+    path = service.store.dir(batch.id) / "report.jsonl"
+    whole = service.store.report_rows(batch.id)
+    with path.open("a") as f:
+        f.write('{"uid": "99", "operat')  # a running dry run mid-write
+    assert service.store.report_rows(batch.id) == whole
+
+
+def test_a_batch_still_in_its_dry_run_cannot_be_deleted_or_discarded(tmp_path):
+    ops = GatedOps()
+    service = prefetching_service(tmp_path, ops)
+    first = first_batch(service)
+    service.delete(first.id, [])  # finish it: the prefetched batch is now open
+    nxt = service.store.state.open_batch
+    assert nxt is not None and nxt.status == BatchStatus.DRY_RUN
+    with pytest.raises(RejectedError, match="not ready"):
+        service.delete(nxt.id, [])
+    with pytest.raises(RejectedError, match="not ready"):
+        service.discard(nxt.id)
+    ops.release.set()
+    service.wait()
+
+
+def test_restart_resumes_preparing_the_next_batch(tmp_path):
+    service = prefetching_service(tmp_path, FakeOps(n=12))
+    first = first_batch(service)
+    service.wait()
+    assert service.store.state.next_batch is not None
+    # Restart: the background batch is interrupted and dropped on load
+    store = ReviewStore(tmp_path / "state", "me@example.com")
+    store.state.batches[-1].status = BatchStatus.DRY_RUN
+    store.save()
+    restarted = ReviewService(
+        ReviewStore(tmp_path / "state", "me@example.com"), FakeOps(n=12), prefetch=True
+    )
+    assert restarted.store.state.open_batch.id == first.id
+    restarted.resume()
+    restarted.wait()
+    nxt = restarted.store.state.next_batch
+    assert nxt is not None and nxt.status == BatchStatus.READY
+    assert nxt.first_uid == 5  # the interrupted batch's emails, offered again

@@ -301,6 +301,8 @@ const $ = (id) => document.getElementById(id);
 
 // ---------- classification helpers ----------
 const CAT_RULES = [
+  // Checked first: a survey about a credit card or a stay is still just a survey
+  ["surveys", /survey|feedback|your opinion|opinion matters|how did we do|how was your|rate (your|us)|tell us (what|how)|review your (recent|experience)/i],
   ["security", /password|sign[- ]?in|log[- ]?in|verif|security|\bcode\b|2fa|two-factor|authenticat|new device/i],
   ["financial", /statement|payment|bank|invoice|receipt|\btax|1099|w-?2|deposit|transfer|refund|balance|transaction|autopay|billing|credit|loan/i],
   ["records", /reservation|itinerary|ticket|booking|appointment|insurance|policy|claim|lease|contract|offer letter|medical|prescription/i],
@@ -309,7 +311,7 @@ const CAT_RULES = [
   ["promotions", /% off|sale\b|deal|free shipping|exclusive|save |discount|coupon|last chance|new arrivals|picks/i],
 ];
 const SENSITIVE = new Set(["financial", "security", "records"]);
-const AUTOMATED = /no-?reply|news|notif|alert|info|hello|orders?|marketing|mail(er)?|updates?|bookings?|support|team|digest|promo|account|service/i;
+const AUTOMATED = /no[-_.]?reply|do[-_.]?not[-_.]?reply|news|notif|alert|info|hello|orders?|marketing|mail(er)?|updates?|bookings?|support|team|digest|promo|account|service/i;
 const TIERS = ["High", "Medium", "Low"];
 const DAY = 86400000;
 
@@ -350,7 +352,7 @@ let rows = [], dels = [], byUid = new Map(), decisions = new Map(), storeKey = n
 let selection = { label: "All proposed deletes", items: null, key: "op:delete" };
 let groupBy = "sender", showState = "all";
 
-function load(text, name) {
+function load(text, name, { refreshing = false, live = null } = {}) {
   const parsed = [];
   let bad = 0;
   for (const line of text.split(/\r?\n/)) {
@@ -358,7 +360,7 @@ function load(text, name) {
     if (!t) continue;
     try { const o = JSON.parse(t); if (o && o.uid != null && o.operation) parsed.push(o); else bad++; } catch { bad++; }
   }
-  if (!parsed.length) { alert("No report rows found. Expected one JSON object per line with uid and operation."); return; }
+  if (!parsed.length) { if (!live) alert("No report rows found. Expected one JSON object per line with uid and operation."); return; }
   const now = Date.now();
   hasExt = { p: parsed.some((r) => typeof r.p === "number"), category: parsed.some((r) => r.category),
              history: parsed.some((r) => "sender_replied" in r) };
@@ -379,14 +381,22 @@ function load(text, name) {
   byUid = new Map(rows.map((r) => [r.uid, r]));
   // Review state is kept per report (keyed by size and UID range) in this browser only.
   storeKey = `reaper-review:${BOOT.email}:batch:${name}`;
-  decisions = new Map();
+  if (!refreshing) decisions = new Map();
   try { const saved = JSON.parse(localStorage.getItem(storeKey) || "{}");
-        for (const [u, v] of Object.entries(saved)) if (byUid.get(u)?.operation === "delete") decisions.set(u, v); } catch {}
-  $("fname").textContent = `Batch ${name} · ${rows.length} emails${bad ? ` · ${bad} unreadable lines skipped` : ""}`;
+        for (const [u, v] of Object.entries(saved)) if (byUid.get(u)?.operation === "delete" && !decisions.has(u)) decisions.set(u, v); } catch {}
+  $("fname").textContent = `Batch ${name} · ${rows.length} emails` + (live ? ` so far, of ${live.total.toLocaleString()} (dry run still going; new ones appear as they're decided)` : "") +
+    (bad ? ` · ${bad} unreadable lines skipped` : "");
   for (const id of ["flow-card", "panel", "stats"]) $(id).classList.remove("hidden");
-  renderRules();
+  if (!refreshing) renderRules();
+  const y = window.scrollY;
   renderSankey(); renderStats();
-  select({ label: "All proposed deletes", items: dels, key: "op:delete" });
+  if (!refreshing) { select({ label: "All proposed deletes", items: dels, key: "op:delete" }); return; }
+  // Same batch, more rows: keep the selected group (re-found by its key), marks and scroll
+  const same = [...sankeyNodes, ...sankeyLinks].find((d) => (d.id ?? d.key) === selection.key);
+  selection.items = selection.key === "op:delete" ? dels : same ? same.items : dels;
+  if (!same && selection.key !== "op:delete") selection = { label: "All proposed deletes", items: dels, key: "op:delete" };
+  renderPanel(); updateSankey();
+  window.scrollTo(0, y);
 }
 
 function persist() { try { localStorage.setItem(storeKey, JSON.stringify(Object.fromEntries(decisions))); } catch {} }
@@ -610,10 +620,12 @@ function renderStats() {
   const c = counts(dels);
   $("s-total").textContent = c.n; $("s-a").textContent = c.a; $("s-x").textContent = c.x; $("s-u").textContent = c.u;
   fillBar($("s-bar"), c);
-  $("delete-btn").disabled = busy();
+  const running = liveBatch();
+  $("delete-btn").disabled = busy() || running;
   $("delete-btn").className = c.a ? "danger" : "";
-  $("delete-btn").textContent = c.a ? `Delete ${c.a} email${c.a === 1 ? "" : "s"}` : "Finish batch, delete nothing";
-  $("discard-btn").disabled = busy();
+  $("delete-btn").textContent = running ? `Delete (once the dry run finishes)${c.a ? ` · ${c.a} marked` : ""}`
+    : c.a ? `Delete ${c.a} email${c.a === 1 ? "" : "s"}` : "Finish batch, delete nothing";
+  $("discard-btn").disabled = busy() || running;
 }
 function refresh() {
   // keep scroll position and open groups; re-render panel in place
@@ -640,8 +652,15 @@ function renderRules() {
 
 // ---------- server-driven batches ----------
 const BOOT = /*__BOOT__*/null;
-let STATE = null, loadedBatch = null, pollTimer = null;
+let STATE = null, loadedBatch = null, pollTimer = null, loadedLive = false, lastReportFetch = 0;
 const busy = () => !!(STATE && STATE.job && STATE.job.running);
+// The batch under review is still being dry-run (its rows arrive as they're decided)
+const liveBatch = () => { const b = STATE && STATE.open_batch && STATE.batches.find((x) => x.id === STATE.open_batch);
+  return !!(b && b.status === "dry_run"); };
+function liveProgress(openBatch) {
+  const p = STATE.job && STATE.job.batch_id === openBatch.id ? STATE.job.progress : STATE.prefetch.progress;
+  return { total: (p && p.total) || openBatch.size || 0 };
+}
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -766,7 +785,7 @@ async function sync() {
   $("start-btn").disabled = busy() || !!open;
   $("start-note").textContent = openBatch && openBatch.prefetched && openBatch.status === "dry_run"
     ? `Batch ${open} is already being prepared.` : open ? `Finish or discard batch ${open} first.` : busy() ? "A job is running." : "";
-  $("start-card").classList.toggle("hidden", !!openBatch && openBatch.status === "ready");
+  $("start-card").classList.toggle("hidden", !!openBatch && (openBatch.status === "ready" || openBatch.status === "dry_run"));
   const KIND = { delete: "Delete", dry_run: "Dry run", sample: "Sampling", train: "Training" };
   if (job && job.running) banner("busy", job.kind === "dry_run" && job.progress
     ? `Dry run of batch ${job.batch_id}: ${fmtProgress(job.progress)}` : `${KIND[job.kind]}: ${job.message}…`);
@@ -786,13 +805,20 @@ async function sync() {
   $("account").textContent = `${BOOT.email} · ${aiLabel()}`;
   renderPrefetch(openBatch);
   renderTraining(job);
-  if (openBatch && openBatch.status === "ready" && loadedBatch !== openBatch.id) {
-    const report = await api(`/api/batches/${openBatch.id}/report`);
-    loadedBatch = openBatch.id;
-    load(report.map((r) => JSON.stringify(r)).join("\n"), String(openBatch.id));
-  } else if (!openBatch || openBatch.status !== "ready") {
-    if (loadedBatch !== null && !busy()) showReview(false);
-  }
+  const live = !!openBatch && openBatch.status === "dry_run";
+  if (openBatch && (openBatch.status === "ready" || live)) {
+    const same = loadedBatch === openBatch.id;
+    // New batch, a running one's next rows (every 5 s), or its final rows once ready
+    if (!same || (live && Date.now() - lastReportFetch > 5000) || (loadedLive && !live)) {
+      lastReportFetch = Date.now();
+      const report = await api(`/api/batches/${openBatch.id}/report`);
+      if (report.length) {
+        load(report.map((r) => JSON.stringify(r)).join("\n"), String(openBatch.id),
+          { refreshing: same, live: live ? liveProgress(openBatch) : null });
+        loadedBatch = openBatch.id; loadedLive = live;
+      }
+    }
+  } else if (loadedBatch !== null && !busy()) showReview(false);
   if (rows.length) renderStats();
   clearTimeout(pollTimer);
   if (busy() || prefetching() || (openBatch && openBatch.status === "dry_run")) pollTimer = setTimeout(sync, 1500);
