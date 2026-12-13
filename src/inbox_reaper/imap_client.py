@@ -29,6 +29,7 @@ from .text_utils import (
     truncate_symmetric,
 )
 from .timeutil import to_utc, utcnow
+from .unsubscribe import parse_list_unsubscribe
 
 logger = logging.getLogger(__name__)
 
@@ -523,6 +524,10 @@ class AsyncIMAPClient:
             date=_parse_date(msg.get("Date", "")),
             attachments=self._extract_attachments(msg),
             has_list_unsubscribe="List-Unsubscribe" in msg,
+            unsubscribe=parse_list_unsubscribe(
+                self._joined_header(msg, "List-Unsubscribe"),
+                self._joined_header(msg, "List-Unsubscribe-Post"),
+            ),
             headers=self._kept_headers(msg),
             links=links[:MAX_LINKS],
             image_count=structure.images,
@@ -536,6 +541,11 @@ class AsyncIMAPClient:
             if key in KEPT_HEADERS:
                 kept.setdefault(key, []).append(self._decode_header(str(value)))
         return {k: "\n".join(v)[:MAX_HEADER_CHARS] for k, v in kept.items()}
+
+    def _joined_header(self, msg: email.message.Message, name: str) -> str | None:
+        """Every ``name`` header, decoded and comma-joined (None if absent)."""
+        values = msg.get_all(name) or []
+        return ",".join(self._decode_header(str(v)) for v in values) or None
 
     def _find_part(self, msg: email.message.Message, content_type: str) -> str:
         """Decoded text of the first non-attachment part of ``content_type``."""

@@ -70,6 +70,16 @@ one exists, dry runs only propose deleting expired one-time codes.
    start the next batch. **Discard batch** drops a batch without deleting; its
    emails are offered again next time.
 
+**Unsubscribe:** after a delete, the batch's unsubscribe list opens: one row
+per sender of the deleted emails (most emails first), with the links from
+their `List-Unsubscribe` header. https links open in a new tab; email
+(`mailto:`) links start a message in your mail app that you send yourself;
+"one-click" marks senders that support RFC 8058 one-click unsubscribe. The
+**Show** button in the batch list reopens it later, and **Preview** shows the
+senders of an open batch's proposed deletes. The app never opens, fetches or
+POSTs an unsubscribe link itself, and the links are never sent to an AI model:
+unsubscribing is always your click. Only https and mailto links are listed.
+
 Safety:
 - Only UIDs that the batch's dry run proposed can be deleted.
 - A delete is refused if the INBOX was renumbered (UIDVALIDITY changed) since
@@ -79,7 +89,7 @@ Safety:
 - The server listens on 127.0.0.1 only, and every request needs a per-run
   token from the page. Other websites can't read your mail or trigger deletes.
 
-Batches, totals and reports are kept in `~/.inbox-reaper/<email>/review`,
+Batches, totals, reports and unsubscribe lists are kept in `~/.inbox-reaper/<email>/review`,
 samples and labels in `~/.inbox-reaper/<email>/training` (`--state-dir`
 moves both), so you can stop and resume any time; a dry run cut
 off by stopping the server is discarded, and an interrupted delete returns to
@@ -374,6 +384,7 @@ asyncio.run(run_streaming_pipeline(config.model_copy(update={"rules_path": "rule
 | `text_utils.py` | HTML/CSS stripping, URL compaction, link and image extraction |
 | `agents.py` | Deterministic filters and the AI classifier |
 | `features.py` | Feature processors and the time rule |
+| `unsubscribe.py` | List-Unsubscribe parsing and the review app's per-sender unsubscribe list |
 | `history.py` | Read-only mailbox history (INBOX and Sent) |
 | `review_app.py`, `web/review.html` | The review app: batch state, background jobs, local HTTP server, review page |
 | `combiner.py` | Logistic-regression combiner and precision-first thresholds |

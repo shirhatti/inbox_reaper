@@ -2,17 +2,20 @@
 
 import asyncio
 import email
+import json
 from email.message import EmailMessage
 from unittest.mock import AsyncMock
 
 import pytest
 
+from inbox_reaper.agents import ai_messages
 from inbox_reaper.imap_client import (
     MAX_BODY_CHARS,
     AsyncIMAPClient,
     IMAPConnectionError,
     parse_fetch_literals,
 )
+from inbox_reaper.unsubscribe import parse_list_unsubscribe
 
 
 def make_client() -> AsyncIMAPClient:
@@ -226,3 +229,74 @@ class TestDeleteEmails:
         client = self.client(set())
         asyncio.run(client.delete_emails(["5"]))
         client.client.expunge.assert_awaited_once()
+
+
+class TestListUnsubscribe:
+    def parse(self, value: str, post: str | None = None):
+        msg = EmailMessage()
+        msg["From"] = "Shop <news@shop.example>"
+        msg["Subject"] = "Deals"
+        msg["Date"] = "Mon, 06 Jan 2025 10:00:00 +0000"
+        msg["List-Unsubscribe"] = value
+        if post is not None:
+            msg["List-Unsubscribe-Post"] = post
+        msg.set_content("Save 50%")
+        return make_client()._parse_message("1", msg.as_bytes())
+
+    def test_https_and_mailto_with_one_click(self):
+        msg = self.parse(
+            "<mailto:unsub@shop.example?subject=unsubscribe>, "
+            "<https://shop.example/u?id=42>",
+            "List-Unsubscribe=One-Click",
+        )
+        assert msg.has_list_unsubscribe is True
+        assert msg.unsubscribe is not None
+        assert msg.unsubscribe.https == ["https://shop.example/u?id=42"]
+        assert msg.unsubscribe.mailto == [
+            "mailto:unsub@shop.example?subject=unsubscribe"
+        ]
+        assert msg.unsubscribe.one_click is True
+
+    def test_mailto_only_is_never_one_click(self):
+        msg = self.parse("<mailto:u@shop.example>", "List-Unsubscribe=One-Click")
+        assert msg.unsubscribe is not None
+        assert msg.unsubscribe.one_click is False
+
+    def test_unsafe_schemes_are_dropped(self):
+        msg = self.parse(
+            "<http://shop.example/u>, <javascript:alert(1)>, <data:text/html,x>"
+        )
+        assert msg.has_list_unsubscribe is True
+        assert msg.unsubscribe is None
+
+    def test_absent(self):
+        msg = make_client()._parse_message("1", raw_message())
+        assert msg.unsubscribe is None
+
+
+class TestParseListUnsubscribe:
+    def test_folded_and_unbracketed_values(self):
+        folded = parse_list_unsubscribe("<https://shop.example/u?\r\n a=1>")
+        assert folded is not None and folded.https == ["https://shop.example/u?a=1"]
+        bare = parse_list_unsubscribe("https://shop.example/u, mailto:u@shop.example")
+        assert bare is not None
+        assert (bare.https, bare.mailto) == (
+            ["https://shop.example/u"],
+            ["mailto:u@shop.example"],
+        )
+
+    def test_duplicates_and_junk(self):
+        u = parse_list_unsubscribe("<https://a.example/x>, <https://a.example/x>")
+        assert u is not None and u.https == ["https://a.example/x"]
+        assert parse_list_unsubscribe("") is None
+        assert parse_list_unsubscribe("<https://>") is None
+        assert parse_list_unsubscribe(f"<https://a.example/{'x' * 3000}>") is None
+        assert parse_list_unsubscribe('<https://a.example/"onclick=x>') is None
+
+    def test_links_are_not_in_the_ai_prompt(self):
+        msg = TestListUnsubscribe().parse(
+            "<https://secret-unsub.example/token123>", "List-Unsubscribe=One-Click"
+        )
+        assert msg.unsubscribe is not None
+        prompt = json.dumps(ai_messages(msg))
+        assert "secret-unsub" not in prompt and "token123" not in prompt
