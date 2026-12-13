@@ -320,8 +320,14 @@ def process(
     "--batch-size",
     default=2000,
     show_default=True,
-    type=click.IntRange(1, 10000),
-    help="Default emails per batch (changeable on the page)",
+    type=click.IntRange(1, 50000),
+    help="Default emails per batch (changeable on the page, up to 50,000)",
+)
+@click.option(
+    "--prefetch/--no-prefetch",
+    default=True,
+    show_default=True,
+    help="Dry-run the next batch in the background while you review one",
 )
 @click.option(
     "--port", default=0, type=int, help="Port on 127.0.0.1 (default: any free)"
@@ -344,6 +350,7 @@ def serve(
     port,
     state_dir,
     no_browser,
+    prefetch,
     ai_backend,
     claude_model,
 ):
@@ -378,6 +385,7 @@ def serve(
         port=port,
         batch_size=batch_size,
         open_browser=not no_browser,
+        prefetch=prefetch,
     )
 
 

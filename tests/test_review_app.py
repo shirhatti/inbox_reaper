@@ -506,3 +506,144 @@ class TestUnsubscribe:
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class GatedOps(FakeOps):
+    """FakeOps whose dry runs after the first wait for ``release``."""
+
+    def __init__(self, n: int = 10):
+        super().__init__(n)
+        self.release = threading.Event()
+        self.dry_runs = 0
+
+    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
+        import asyncio  # noqa: PLC0415
+
+        self.dry_runs += 1
+        if self.dry_runs > 1:
+            await asyncio.to_thread(self.release.wait, 5)
+        await super().dry_run(uids_path, report_path)
+
+
+def first_batch(service: ReviewService, size: int = 4):
+    """Start a batch and wait for its own dry run only (not the prefetch)."""
+    batch = service.start_batch(size)
+    service._thread.join(5)
+    assert service.job.error is None, service.job.error
+    return batch
+
+
+def prefetching_service(tmp_path, ops=None) -> ReviewService:
+    return ReviewService(
+        ReviewStore(tmp_path / "state", "me@example.com"),
+        ops or FakeOps(),
+        prefetch=True,
+    )
+
+
+class TestPrefetch:
+    def test_next_batch_is_prepared_while_reviewing(self, tmp_path):
+        service = prefetching_service(tmp_path)
+        first = ready_batch(service)
+        service.wait()
+        state = service.store.state
+        assert state.open_batch is first
+        nxt = state.next_batch
+        assert nxt is not None and nxt.prefetched
+        assert nxt.status == BatchStatus.READY
+        assert (nxt.first_uid, nxt.last_uid, nxt.size) == (5, 8, 4)
+        # Only one batch ahead: the prefetched one doesn't prefetch another
+        assert len(state.batches) == 2
+
+    def test_delete_then_next_batch_is_open_and_one_more_is_prepared(self, tmp_path):
+        ops = FakeOps(n=12)
+        service = prefetching_service(tmp_path, ops)
+        first = ready_batch(service)
+        service.wait()
+        service.delete(first.id, ["2"])
+        service.wait()
+        state = service.store.state
+        assert first.status == BatchStatus.DONE and ops.deleted_calls == [["2"]]
+        assert state.open_batch.id == 2 and state.open_batch.status == BatchStatus.READY
+        assert state.next_batch is not None
+        assert (state.next_batch.first_uid, state.next_batch.last_uid) == (9, 12)
+
+    def test_delete_does_not_wait_for_a_running_prefetch(self, tmp_path):
+        ops = GatedOps()
+        service = prefetching_service(tmp_path, ops)
+        first = first_batch(service)
+        assert service.prefetch_job and service.prefetch_job.running
+        service.delete(first.id, ["2", "4"])
+        service._thread.join(5)
+        assert first.status == BatchStatus.DONE and ops.deleted_calls == [["2", "4"]]
+        assert service.store.state.open_batch.status == BatchStatus.DRY_RUN
+        ops.release.set()
+        service.wait()
+        assert service.store.state.open_batch.status == BatchStatus.READY
+
+    def test_discard_drops_the_prepared_batch_so_emails_return_in_order(self, tmp_path):
+        service = prefetching_service(tmp_path)
+        first = ready_batch(service)
+        service.wait()
+        nxt = service.store.state.next_batch
+        service.discard(first.id)
+        assert first.status == nxt.status == BatchStatus.DISCARDED
+        assert service.store.state.cursor == 0
+        again = ready_batch(service)
+        assert (again.first_uid, again.last_uid) == (1, 4)
+
+    def test_discard_while_prefetch_runs_leaves_it_unused(self, tmp_path):
+        ops = GatedOps()
+        service = prefetching_service(tmp_path, ops)
+        first = first_batch(service)
+        running = service.store.state.next_batch
+        service.discard(first.id)
+        ops.release.set()
+        service.wait()
+        assert running.status == BatchStatus.DISCARDED
+        assert running.error == f"dropped with batch {first.id}"
+        assert service.store.state.open_batch is None
+        assert service.store.state.cursor == 0
+
+    def test_only_the_batch_under_review_can_be_decided(self, tmp_path):
+        service = prefetching_service(tmp_path)
+        ready_batch(service)
+        service.wait()
+        nxt = service.store.state.next_batch
+        for action in (
+            lambda: service.delete(nxt.id, []),
+            lambda: service.discard(nxt.id),
+        ):
+            with pytest.raises(RejectedError, match="after the batch under review"):
+                action()
+
+    def test_no_prefetch_when_nothing_is_left(self, tmp_path):
+        service = prefetching_service(tmp_path, FakeOps(n=4))
+        ready_batch(service)
+        service.wait()
+        assert service.store.state.next_batch is None
+        assert len(service.store.state.batches) == 1
+
+    def test_off_by_default_in_the_service(self, tmp_path):
+        service = make_service(tmp_path)
+        ready_batch(service)
+        service.wait()
+        assert service.store.state.next_batch is None
+
+    def test_restart_discards_an_unfinished_prefetch(self, tmp_path):
+        ops = GatedOps()
+        service = prefetching_service(tmp_path, ops)
+        first_batch(service)
+        restarted = ReviewStore(tmp_path / "state", "me@example.com")
+        ops.release.set()
+        service.wait()
+        batches = restarted.state.batches
+        assert batches[0].status == BatchStatus.READY
+        assert batches[1].status == BatchStatus.DISCARDED
+
+    def test_large_batches_are_accepted(self, tmp_path):
+        service = make_service(tmp_path, FakeOps(n=20000))
+        batch = ready_batch(service, size=15000)
+        assert batch.size == 15000
+        with pytest.raises(RejectedError, match="between 1 and 50000"):
+            service.start_batch(50001)

@@ -168,18 +168,19 @@ details.rules ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: 
 <main>
   <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
   <div id="clean-view">
+  <div id="prefetch-note" class="banner hidden" role="status" aria-live="polite"></div>
   <div id="no-combiner" class="banner err hidden">No combiner yet, so dry runs only propose deleting expired one-time codes.
     <button id="go-train" style="margin-left:8px">Train one</button></div>
   <section class="card" id="start-card">
     <div class="row">
       <b>Next batch</b>
-      <label class="small">Emails <input type="number" id="batch-size" min="1" max="10000" step="100"></label>
+      <label class="small">Emails <input type="number" id="batch-size" min="1" max="50000" step="500"></label>
       <button class="primary" id="start-btn">Start dry run</button>
       <span class="muted small" id="start-note"></span>
     </div>
     <p class="muted small" style="margin:8px 0 0">A dry run changes nothing in your mailbox. It proposes deletes for the next
       unreviewed emails (oldest first); you then mark each one <b>Delete</b> or <b>Don't delete</b>. Anything undecided is kept.
-      Deletes are permanent.</p>
+      Deletes are permanent. <span id="prefetch-help"></span></p>
   </section>
   <section class="card" id="history-card">
     <div class="row"><b>Batches</b><span class="muted small" id="totals"></span></div>
@@ -660,12 +661,33 @@ const fmtDate = (s) => (s ? new Date(s).toLocaleString() : "");
 const STATUS = { dry_run: "dry run…", ready: "awaiting review", deleting: "deleting…", done: "done",
                  discarded: "discarded", failed: "failed" };
 
+const statusLabel = (b) => (b.status === "dry_run" && b.prefetched ? "preparing in background…" : STATUS[b.status]);
+const prefetching = () => !!(STATE && STATE.prefetch && STATE.prefetch.running);
+const aiLabel = () => (BOOT.ai ? `AI on (${BOOT.ai_backend === "claude" ? "Claude" : "local model"})` : "AI off");
+
+function renderPrefetch(openBatch) {
+  const note = $("prefetch-note");
+  const next = STATE.next_batch ? STATE.batches.find((b) => b.id === STATE.next_batch) : null;
+  let text = "", kind = "busy";
+  if (openBatch && openBatch.status === "ready" && next) {
+    if (next.status === "dry_run") text = `Next: batch ${next.id} is being prepared in the background` +
+      (next.size ? ` (${next.size} emails)` : "") + ". It opens here when you delete or discard this batch.";
+    else if (next.status === "ready") { kind = "ok"; text = `Next: batch ${next.id} is ready (${next.proposed} proposed deletes ` +
+      `in ${next.size} emails). It opens as soon as you delete or discard this batch.`; }
+  } else if (openBatch && openBatch.status === "dry_run" && openBatch.prefetched) {
+    text = `Batch ${openBatch.id} is being prepared in the background` + (openBatch.size ? ` (${openBatch.size} emails)` : "") + "; it opens here when ready.";
+  } else if (STATE.prefetch && STATE.prefetch.error && !prefetching() && !next) {
+    kind = "err"; text = `Preparing the next batch in the background failed: ${STATE.prefetch.error}`;
+  }
+  note.className = `banner ${kind}${text ? "" : " hidden"}`; note.textContent = text;
+}
+
 function renderHistory() {
   const t = STATE.totals;
   $("totals").textContent = `${t.batches} finished · ${t.reviewed} emails reviewed · ${t.deleted} deleted`;
   $("history").replaceChildren(...STATE.batches.slice().reverse().map((b) => h("tr", {},
     h("td", {}, b.id), h("td", {}, b.size ? `${b.first_uid}–${b.last_uid}` : ""),
-    h("td", { title: b.error || "" }, STATUS[b.status] + (b.error ? ` (${b.error})` : "")),
+    h("td", { title: b.error || "" }, statusLabel(b) + (b.error ? ` (${b.error})` : "")),
     h("td", {}, b.size || ""), h("td", {}, b.proposed || ""), h("td", {}, b.marked || ""),
     h("td", {}, b.status === "done" ? b.deleted + (b.remaining ? ` (${b.remaining} still there)` : "") : ""),
     h("td", { class: "small" }, fmtDate(b.finished_at)),
@@ -721,13 +743,17 @@ async function sync() {
   const job = STATE.job, open = STATE.open_batch;
   const openBatch = open ? STATE.batches.find((b) => b.id === open) : null;
   $("start-btn").disabled = busy() || !!open;
-  $("start-note").textContent = open ? `Finish or discard batch ${open} first.` : busy() ? "A job is running." : "";
+  $("start-note").textContent = openBatch && openBatch.prefetched && openBatch.status === "dry_run"
+    ? `Batch ${open} is already being prepared.` : open ? `Finish or discard batch ${open} first.` : busy() ? "A job is running." : "";
   $("start-card").classList.toggle("hidden", !!openBatch && openBatch.status === "ready");
   const KIND = { delete: "Delete", dry_run: "Dry run", sample: "Sampling", train: "Training" };
   if (job && job.running) banner("busy", `${KIND[job.kind]}: ${job.message}…`);
   else if (job && job.error) banner("err", `${KIND[job.kind]} failed: ${job.error}`);
   else if (job && job.message) banner("ok",
-    job.kind === "delete" ? `Batch ${job.batch_id}: ${job.message}. Start the next batch when you're ready.`
+    job.kind === "delete" ? `Batch ${job.batch_id}: ${job.message}. ` + (
+      openBatch && openBatch.status === "ready" ? `Batch ${openBatch.id} is ready below.`
+      : openBatch && openBatch.status === "dry_run" ? `Batch ${openBatch.id} is being prepared.`
+      : "Start the next batch when you're ready.")
     : job.kind === "dry_run" ? `Batch ${job.batch_id} ready: ${job.message}. Mark what to delete below.`
     : job.kind === "sample" ? `Sampling: ${job.message}.` : `Combiner ${job.message}.`);
   if (job && job.kind === "delete" && !job.running && !job.error && unsubShownFor !== job.batch_id) {
@@ -735,7 +761,8 @@ async function sync() {
     if (done && done.status === "done" && done.deleted) showUnsub(job.batch_id);
   }
   $("no-combiner").classList.toggle("hidden", STATE.combiner_active);
-  $("account").textContent = `${BOOT.email} · AI ${BOOT.ai ? "on" : "off"}`;
+  $("account").textContent = `${BOOT.email} · ${aiLabel()}`;
+  renderPrefetch(openBatch);
   renderTraining(job);
   if (openBatch && openBatch.status === "ready" && loadedBatch !== openBatch.id) {
     const report = await api(`/api/batches/${openBatch.id}/report`);
@@ -746,7 +773,7 @@ async function sync() {
   }
   if (rows.length) renderStats();
   clearTimeout(pollTimer);
-  if (busy()) pollTimer = setTimeout(sync, 1500);
+  if (busy() || prefetching() || (openBatch && openBatch.status === "dry_run")) pollTimer = setTimeout(sync, 1500);
 }
 
 $("start-btn").addEventListener("click", async () => {
@@ -776,15 +803,20 @@ $("delete-btn").addEventListener("click", async () => {
 });
 
 $("discard-btn").addEventListener("click", async () => {
-  if (!loadedBatch || !confirm(`Discard batch ${loadedBatch}? Nothing is deleted, and its emails are offered again in the next batch.`)) return;
+  const next = STATE && STATE.next_batch;
+  if (!loadedBatch || !confirm(`Discard batch ${loadedBatch}? Nothing is deleted, and its emails are offered again in the next batch.` +
+    (next ? `\n\nBatch ${next}, prepared in the background, is dropped too, so these emails come back in order.` : ""))) return;
   try { await api(`/api/batches/${loadedBatch}/discard`, {}); try { localStorage.removeItem(storeKey); } catch {} }
   catch (e) { banner("err", e.message); }
   showReview(false);
   sync();
 });
 
-$("account").textContent = `${BOOT.email} · AI ${BOOT.ai ? "on" : "off"}`;
+$("account").textContent = `${BOOT.email} · ${aiLabel()}`;
 $("batch-size").value = BOOT.batch_size;
+$("batch-size").max = BOOT.max_batch_size || 50000;
+$("prefetch-help").textContent = BOOT.prefetch
+  ? "While you review a batch, the next one is dry-run in the background (same size), so it's ready when you finish." : "";
 
 // ---------- Train view ----------
 let samples = null, queue = [], qpos = 0, backStack = [], lastTrainingJob = null;

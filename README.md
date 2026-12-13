@@ -61,7 +61,8 @@ one exists, dry runs only propose deleting expired one-time codes.
 **Clean up** runs the delete loop, one batch at a time:
 
 1. **Start dry run:** proposes deletes for the next unreviewed emails, oldest
-   first (2,000 by default). Nothing in the mailbox changes.
+   first (2,000 by default, up to 50,000; `--batch-size` or the page).
+   Nothing in the mailbox changes.
 2. **Review:** a sankey shows the batch flowing to delete reasons, risk tiers
    (High / Medium / Low) and categories. Click any box or band to see its
    emails grouped by sender, and mark each one **Delete** or **Don't delete**,
@@ -70,6 +71,13 @@ one exists, dry runs only propose deleting expired one-time codes.
    deleted, and the INBOX is searched afterwards to check they're gone. Then
    start the next batch. **Discard batch** drops a batch without deleting; its
    emails are offered again next time.
+
+**Prefetch:** while you review a batch, the next one (same size) is dry-run in
+the background, so it opens as soon as you delete or discard the current one.
+At most one batch is prepared ahead. Deleting never waits for it, and
+discarding the current batch drops the prepared one too, so the discarded
+emails come back in order. With `--ai-backend claude` a prepared batch you
+never get to still costs its API calls; `--no-prefetch` turns it off.
 
 **Unsubscribe:** after a delete, the batch's unsubscribe list opens: one row
 per sender of the deleted emails (most emails first), with the links from

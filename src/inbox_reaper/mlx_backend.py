@@ -11,10 +11,16 @@ import asyncio
 import importlib.util
 import logging
 import sys
+import threading
 from types import ModuleType
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# One generation at a time per process: the review app can run a background
+# dry run next to a delete's re-check, and MLX is not safe to call
+# concurrently on one model (it would also double peak memory)
+_GENERATE_LOCK = threading.Lock()
 
 # Global model cache to avoid reloading models
 _model_cache: dict[str, tuple[Any, Any]] = {}
@@ -99,23 +105,24 @@ def generate_text(
         ImportError: If mlx-lm is not installed
     """
     generate = _mlx_lm().generate
-    model, tokenizer = get_mlx_model(model_name)
+    with _GENERATE_LOCK:
+        model, tokenizer = get_mlx_model(model_name)
 
-    # Use chat template for instruct models (much better JSON compliance)
-    prompt = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
-    )
-
-    # Note: MLX generate() returns the completion (without the prompt)
-    response = str(
-        generate(
-            model,
-            tokenizer,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            verbose=False,  # Suppress token-by-token output
+        # Use chat template for instruct models (much better JSON compliance)
+        prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
         )
-    )
+
+        # Note: MLX generate() returns the completion (without the prompt)
+        response = str(
+            generate(
+                model,
+                tokenizer,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                verbose=False,  # Suppress token-by-token output
+            )
+        )
 
     if len(response) < 10:
         logger.warning(
@@ -144,15 +151,15 @@ def generate_text_batch(
 ) -> list[str]:
     """Generate one completion per chat in a single batched MLX call.
 
-    Returns completions in input order. Not safe to call concurrently with
-    other generation on the same model; callers serialize access.
+    Returns completions in input order. Calls are serialized process-wide.
     """
     if not messages_list:
         return []
     batch_generate = _mlx_lm().batch_generate
-    model, tokenizer = get_mlx_model(model_name)
-    prompts = [_encode_prompt(tokenizer, messages) for messages in messages_list]
-    response = batch_generate(model, tokenizer, prompts, max_tokens=max_tokens)
+    with _GENERATE_LOCK:
+        model, tokenizer = get_mlx_model(model_name)
+        prompts = [_encode_prompt(tokenizer, m) for m in messages_list]
+        response = batch_generate(model, tokenizer, prompts, max_tokens=max_tokens)
     return [str(text) for text in response.texts]
 
 

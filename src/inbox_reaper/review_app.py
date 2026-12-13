@@ -57,7 +57,7 @@ from .unsubscribe import sender_list
 logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 2000
-MAX_BATCH_SIZE = 10000
+MAX_BATCH_SIZE = 50000
 STATE_VERSION = 1
 
 
@@ -89,7 +89,14 @@ class Batch(BaseModel):
     deleted: int = 0  # emails the real run deleted
     remaining: int | None = None  # marked UIDs still in the INBOX afterwards
     inbox_after: int | None = None
+    # Unreviewed UIDs after this batch when its dry run surveyed the INBOX
+    remaining_after: int | None = None
+    # Dry-run in the background while the batch before it was being reviewed
+    prefetched: bool = False
     error: str | None = None
+
+
+OPEN_STATUSES = {BatchStatus.DRY_RUN, BatchStatus.READY, BatchStatus.DELETING}
 
 
 class ReviewState(BaseModel):
@@ -108,17 +115,21 @@ class ReviewState(BaseModel):
         return max(live, default=0)
 
     @property
+    def open_batches(self) -> list[Batch]:
+        """Batches still awaiting a decision, oldest first: the one under
+        review and, at most, the next one prepared in the background."""
+        return [b for b in self.batches if b.status in OPEN_STATUSES]
+
+    @property
     def open_batch(self) -> Batch | None:
-        """The batch still awaiting a decision (at most one at a time)."""
-        return next(
-            (
-                b
-                for b in self.batches
-                if b.status
-                in {BatchStatus.DRY_RUN, BatchStatus.READY, BatchStatus.DELETING}
-            ),
-            None,
-        )
+        """The batch to review (or being dry-run, or deleting) now."""
+        return next(iter(self.open_batches), None)
+
+    @property
+    def next_batch(self) -> Batch | None:
+        """The batch prepared in the background after ``open_batch``."""
+        batches = self.open_batches
+        return batches[1] if len(batches) > 1 else None
 
     def batch(self, batch_id: int) -> Batch:
         for b in self.batches:
@@ -370,6 +381,8 @@ class ReviewService:
         ops: MailOps,
         training: TrainingStore | None = None,
         config: Config | None = None,
+        *,
+        prefetch: bool = False,
     ):
         self.store = store
         self.ops = ops
@@ -381,10 +394,20 @@ class ReviewService:
         self.combiner_path = self.config.combiner_path
         self.job: Job | None = None
         self._thread: threading.Thread | None = None
+        # Background dry run of the next batch while the open one is reviewed
+        self.prefetch = prefetch
+        self.prefetch_job: Job | None = None
+        self._prefetch_thread: threading.Thread | None = None
+        self._batch_size = DEFAULT_BATCH_SIZE
 
     # -- helpers -----------------------------------------------------------
 
-    def _start(self, job: Job, work: Callable[[], Any]) -> None:
+    def _start(
+        self, job: Job, work: Callable[[], Any], *, background: bool = False
+    ) -> None:
+        """Run ``work`` in a thread: the page's job, or (``background``) the
+        next batch's prefetch, which never blocks the page's actions."""
+
         def run() -> None:
             try:
                 asyncio.run(work())
@@ -394,15 +417,25 @@ class ReviewService:
                 job.error = str(e) or type(e).__name__
             finally:
                 job.running = False
+            if job.kind in {"dry_run", "delete"}:
+                self._maybe_prefetch()
 
-        self.job = job
-        self._thread = threading.Thread(target=run, daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=run, daemon=True)
+        if background:
+            self.prefetch_job, self._prefetch_thread = job, thread
+        else:
+            self.job, self._thread = job, thread
+        thread.start()
 
     def wait(self, timeout: float = 30) -> None:
-        """Block until the current job finishes (tests and shutdown)."""
-        if self._thread:
-            self._thread.join(timeout)
+        """Block until running jobs finish, prefetches included (tests and
+        shutdown)."""
+        for thread in (self._thread, self._prefetch_thread):
+            if thread:
+                thread.join(timeout)
+        # A finished job may have started the next prefetch
+        if self._prefetch_thread and self._prefetch_thread.is_alive():
+            self._prefetch_thread.join(timeout)
 
     def _check_idle(self) -> None:
         if self.job and self.job.running:
@@ -417,29 +450,59 @@ class ReviewService:
             self._check_idle()
             if open_batch := self.store.state.open_batch:
                 raise BusyError(f"batch {open_batch.id} is still awaiting a decision")
-            state = self.store.state
-            batch = Batch(
-                id=max((b.id for b in state.batches), default=0) + 1,
-                first_uid=state.cursor + 1,
-                last_uid=state.cursor,
-                size=0,
-            )
-            state.batches.append(batch)
-            self.store.save()
-            job = Job("dry_run", batch.id, message="finding the next emails")
+            self._batch_size = size
+            batch, job = self._new_batch(prefetched=False)
+        self._start(job, self._dry_run_work(batch, size, job))
+        return batch
 
+    def _new_batch(self, *, prefetched: bool) -> tuple[Batch, Job]:
+        """Append a batch after the cursor (call with the store lock held)."""
+        state = self.store.state
+        batch = Batch(
+            id=max((b.id for b in state.batches), default=0) + 1,
+            first_uid=state.cursor + 1,
+            last_uid=state.cursor,
+            size=0,
+            prefetched=prefetched,
+        )
+        state.batches.append(batch)
+        self.store.save()
+        return batch, Job("dry_run", batch.id, message="finding the next emails")
+
+    def _dry_run_work(self, batch: Batch, size: int, job: Job) -> Callable[[], Any]:
         async def work() -> None:
             try:
                 await self._dry_run(batch, size, job)
             except Exception as e:
                 with self.store.lock:
-                    batch.status, batch.error = BatchStatus.FAILED, str(e)
-                    batch.finished_at = utcnow()
-                    self.store.save()
+                    if batch.status == BatchStatus.DRY_RUN:
+                        batch.status, batch.error = BatchStatus.FAILED, str(e)
+                        batch.finished_at = utcnow()
+                        self.store.save()
                 raise
 
-        self._start(job, work)
-        return batch
+        return work
+
+    def _maybe_prefetch(self) -> None:
+        """Dry-run the next batch in the background while the open one is
+        being reviewed: only when exactly one batch is open and ready, no
+        prefetch is running, and unreviewed emails are left."""
+        if not self.prefetch:
+            return
+        with self.store.lock:
+            open_batches = self.store.state.open_batches
+            if (
+                len(open_batches) != 1
+                or open_batches[0].status != BatchStatus.READY
+                or not open_batches[0].remaining_after
+                or (self.prefetch_job and self.prefetch_job.running)
+            ):
+                return
+            size = self._batch_size
+            batch, job = self._new_batch(prefetched=True)
+            job.message = f"preparing batch {batch.id} in the background"
+        logger.info("Prefetching batch %s (%s emails)", batch.id, size)
+        self._start(job, self._dry_run_work(batch, size, job), background=True)
 
     async def _dry_run(self, batch: Batch, size: int, job: Job) -> None:
         state = self.store.state
@@ -456,13 +519,20 @@ class ReviewService:
         uids_path = directory / "uids.txt"
         uids_path.write_text("".join(f"{u}\n" for u in survey.uids))
         with self.store.lock:
+            if batch.status != BatchStatus.DRY_RUN:  # discarded meanwhile
+                job.message = f"batch {batch.id} was discarded"
+                return
             batch.first_uid, batch.last_uid = survey.uids[0], survey.uids[-1]
             batch.size, batch.uidvalidity = len(survey.uids), survey.uidvalidity
+            batch.remaining_after = survey.remaining_after
             self.store.save()
         job.message = f"dry run of {len(survey.uids)} emails"
         await self.ops.dry_run(uids_path, directory / "report.jsonl")
         rows = self.store.report_rows(batch.id)
         with self.store.lock:
+            if batch.status != BatchStatus.DRY_RUN:
+                job.message = f"batch {batch.id} was discarded"
+                return
             batch.proposed = sum(r.get("operation") == "delete" for r in rows)
             batch.status = BatchStatus.READY
             self.store.save()
@@ -474,9 +544,7 @@ class ReviewService:
     def delete(self, batch_id: int, uids: list[str]) -> Batch:
         with self.store.lock:
             self._check_idle()
-            batch = self._batch(batch_id)
-            if batch.status != BatchStatus.READY:
-                raise RejectedError(f"batch {batch_id} is {batch.status}, not ready")
+            batch = self._reviewable(batch_id)
             proposed = {
                 str(r["uid"])
                 for r in self.store.report_rows(batch_id)
@@ -491,14 +559,16 @@ class ReviewService:
             path = self.store.dir(batch_id) / "delete.txt"
             path.write_text("".join(f"{u}\n" for u in marked))
             batch.marked = len(marked)
-            if not marked:  # nothing to delete: the batch is simply finished
+            if marked:
+                batch.status = BatchStatus.DELETING
+                job = Job("delete", batch_id, message=f"deleting {len(marked)} emails")
+            else:  # nothing to delete: the batch is simply finished
                 batch.status, batch.finished_at = BatchStatus.DONE, utcnow()
-                self.store.save()
                 self.job = Job("delete", batch_id, running=False, message="kept all")
-                return batch
-            batch.status = BatchStatus.DELETING
             self.store.save()
-            job = Job("delete", batch_id, message=f"deleting {len(marked)} emails")
+        if not marked:
+            self._maybe_prefetch()
+            return batch
 
         async def work() -> None:
             try:
@@ -652,14 +722,32 @@ class ReviewService:
         return out
 
     def discard(self, batch_id: int) -> Batch:
+        """Drop the batch under review without deleting. The batch prepared
+        after it is dropped too, so the discarded emails are offered again in
+        order (a running prefetch finishes unused)."""
         with self.store.lock:
             self._check_idle()
-            batch = self._batch(batch_id)
-            if batch.status != BatchStatus.READY:
-                raise RejectedError(f"batch {batch_id} is {batch.status}, not ready")
-            batch.status, batch.finished_at = BatchStatus.DISCARDED, utcnow()
+            batch = self._reviewable(batch_id)
+            later = self.store.state.next_batch  # before this one closes
+            now = utcnow()
+            batch.status, batch.finished_at = BatchStatus.DISCARDED, now
+            if later:
+                later.status, later.finished_at = BatchStatus.DISCARDED, now
+                later.error = f"dropped with batch {batch_id}"
             self.store.save()
             return batch
+
+    def _reviewable(self, batch_id: int) -> Batch:
+        """The batch under review, ready for a decision (store lock held)."""
+        batch = self._batch(batch_id)
+        if batch.status != BatchStatus.READY:
+            raise RejectedError(f"batch {batch_id} is {batch.status}, not ready")
+        if batch is not self.store.state.open_batch:
+            raise RejectedError(
+                f"batch {batch_id} comes after the batch under review; "
+                "finish that one first"
+            )
+        return batch
 
     def _batch(self, batch_id: int) -> Batch:
         try:
@@ -679,6 +767,12 @@ class ReviewService:
                 "email": state.email,
                 "batches": [b.model_dump(mode="json") for b in state.batches],
                 "open_batch": state.open_batch.id if state.open_batch else None,
+                "next_batch": state.next_batch.id if state.next_batch else None,
+                "prefetch": {
+                    "enabled": self.prefetch,
+                    "running": bool(self.prefetch_job and self.prefetch_job.running),
+                    "error": self.prefetch_job.error if self.prefetch_job else None,
+                },
                 "cursor": state.cursor,
                 "totals": self.store.totals(),
                 "training": self.training.summary(),
@@ -881,6 +975,7 @@ def serve(
     port: int = 0,
     batch_size: int = DEFAULT_BATCH_SIZE,
     open_browser: bool = True,
+    prefetch: bool = True,
 ) -> None:
     """Run the review app until interrupted."""
     from .labeling import CATEGORIES  # noqa: PLC0415
@@ -895,11 +990,15 @@ def serve(
             update={"combiner_path": str(training.combiner_path)}
         )
         print(f"Using the combiner trained here: {training.combiner_path}")
-    service = ReviewService(store, IMAPOps(config), training, config)
+    service = ReviewService(store, IMAPOps(config), training, config, prefetch=prefetch)
+    service._batch_size = batch_size
     settings = {
         "email": config.email,
         "batch_size": batch_size,
+        "max_batch_size": MAX_BATCH_SIZE,
+        "prefetch": prefetch,
         "ai": config.use_ai,
+        "ai_backend": config.ai_backend if config.use_ai else None,
         "categories": list(CATEGORIES),
     }
     server = ReviewServer(service, settings, port)
@@ -911,7 +1010,7 @@ def serve(
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping (waiting for a running job to finish)...")
+        print("\nStopping (waiting for running jobs to finish)...")
         service.wait(timeout=600)
     finally:
         server.server_close()
