@@ -9,6 +9,7 @@ import pytest
 from inbox_reaper import claude_backend
 from inbox_reaper.agents import (
     AIClassificationResponse,
+    KeepOrDeleteResponse,
     classify_batch_with_ai,
     classify_with_ai,
 )
@@ -71,10 +72,59 @@ def test_request_uses_configured_model_effort_and_schema(client):
     kwargs = client.messages.parse.call_args.kwargs
     assert kwargs["model"] == "claude-haiku-5-5"
     assert kwargs["output_config"] == {"effort": "medium"}
-    assert kwargs["output_format"] is AIClassificationResponse
+    assert kwargs["output_format"] is KeepOrDeleteResponse  # the default question
     assert kwargs["system"]
     assert [m["role"] for m in kwargs["messages"]] == ["user"]
     assert "has an unsubscribe header" in kwargs["messages"][0]["content"]
+
+
+def test_marketing_question_uses_its_own_schema(client):
+    client.messages.parse.return_value = response(
+        AIClassificationResponse(is_marketing=False, confidence=0.9)
+    )
+    config = CONFIG.model_copy(update={"ai_question": "marketing"})
+    classify_with_ai(make_email("1"), config)
+    assert client.messages.parse.call_args.kwargs["output_format"] is (
+        AIClassificationResponse
+    )
+
+
+@pytest.mark.parametrize(
+    ("delete", "confidence", "expected"),
+    [
+        (True, 0.95, Decision.DELETE),
+        (True, 0.5, Decision.KEEP),
+        (False, 0.99, Decision.KEEP),
+    ],
+)
+def test_keep_or_delete_answer_decides(client, delete, confidence, expected):
+    client.messages.parse.return_value = response(
+        KeepOrDeleteResponse(
+            category="notification",
+            lifetime="days",
+            is_marketing=False,  # not marketing, yet deletable: an old alert
+            delete=delete,
+            confidence=confidence,
+        )
+    )
+    result = classify_with_ai(make_email("1"), CONFIG)
+    assert result.decision == expected
+
+
+def test_keep_or_delete_prompt_names_the_owner_and_the_age(client):
+    client.messages.parse.return_value = response(
+        KeepOrDeleteResponse(
+            category="record",
+            lifetime="forever",
+            is_marketing=False,
+            delete=False,
+            confidence=0.9,
+        )
+    )
+    classify_with_ai(make_email("1"), CONFIG)
+    kwargs = client.messages.parse.call_args.kwargs
+    assert CONFIG.email in kwargs["system"]
+    assert "old)" in kwargs["messages"][0]["content"]  # "Email (... old):"
 
 
 @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])

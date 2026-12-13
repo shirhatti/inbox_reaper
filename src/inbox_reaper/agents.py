@@ -8,7 +8,9 @@ Claude API requests, by ``Config.ai_backend``).
 import json
 import logging
 import re
+from datetime import timedelta
 from email.utils import parseaddr
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -31,7 +33,12 @@ from .text_utils import (  # noqa: F401 - re-exported for callers/tests
 
 
 class AIClassificationResponse(BaseModel):
-    """Schema for AI classification response with confidence score."""
+    """Schema for AI classification response with confidence score.
+
+    ``delete``, ``lifetime`` and ``category`` are answered only to the
+    keep-or-delete question; when ``delete`` is set it decides, otherwise
+    ``is_marketing`` does.
+    """
 
     is_marketing: bool = Field(
         description="Whether the email is marketing/promotional content"
@@ -41,6 +48,37 @@ class AIClassificationResponse(BaseModel):
         le=1.0,
         description="Confidence score between 0.0 and 1.0 for the classification",
     )
+    delete: bool | None = None
+    lifetime: Literal["minutes", "days", "forever"] | None = None
+    category: str | None = None
+
+
+EMAIL_KINDS = (
+    "record",  # receipt, order/payment confirmation, statement, tax, contract
+    "personal",  # written by a person to the owner
+    "work",
+    "account_security",  # breach notice, password or security change
+    "notification",  # alert, reminder, social/course/app notification
+    "logistics",  # delivery, pickup, check-in, reservation, appointment
+    "marketing",  # promotion, sale, newsletter, offer
+    "survey",
+    "other",
+)
+
+
+class KeepOrDeleteResponse(BaseModel):
+    """What Claude fills in for the keep-or-delete question."""
+
+    category: Literal[EMAIL_KINDS]  # type: ignore[valid-type]
+    lifetime: Literal["minutes", "days", "forever"] = Field(
+        description="How long this kind of email stays useful after it arrives"
+    )
+    is_marketing: bool
+    delete: bool = Field(description="Whether the owner would delete it today")
+    confidence: float = Field(ge=0.0, le=1.0, description="Confidence in delete")
+
+    def as_classification(self) -> AIClassificationResponse:
+        return AIClassificationResponse(**self.model_dump())
 
 
 # Cache the JSON schema at module level (generated once, reused for all classifications)
@@ -291,6 +329,101 @@ def parse_ai_response(response: str) -> AIClassificationResponse:
     return AIClassificationResponse(**json.loads(response_text[json_start:json_end]))
 
 
+_AGE_BANDS = (
+    (timedelta(hours=1), "less than an hour old"),
+    (timedelta(days=1), "less than a day old"),
+    (timedelta(days=30), "less than a month old"),
+    (timedelta(days=365), "less than a year old"),
+    (timedelta(days=5 * 365), "1-5 years old"),
+)
+
+
+def age_band(email: Email) -> str:
+    """Coarse age, stable from day to day (so cached verdicts stay valid)."""
+    from .features import email_age  # noqa: PLC0415 - features imports agents
+    from .state import utcnow  # noqa: PLC0415
+
+    age = email_age(email, utcnow())
+    return next((text for limit, text in _AGE_BANDS if age < limit), "over 5 years old")
+
+
+_KEEP_OR_DELETE_RULES = (
+    "KEEP, whatever its age:\n"
+    "- Records: receipts, order and payment confirmations, invoices, bank "
+    'and card statements (including "your statement is ready"), tax forms '
+    "and tax consents, contracts, leases, fee or charge changes, insurance,"
+    " medical results and notices\n"
+    "- Account notices with lasting consequences: data breach, account "
+    'closed or expiring, "action required" or verification for an account '
+    "the owner runs (a seller account, a phone number)\n"
+    "- Mail written by a person to the owner, mail the owner sent "
+    "(including from a work address), and work mail\n"
+    "\n"
+    "DELETE:\n"
+    "- Marketing, promotions, sales, offers, newsletters, digests\n"
+    "- Notifications and alerts whose moment has passed: balance and "
+    'transaction alerts, "payment due" reminders, course and app '
+    "notifications, social updates\n"
+    "- Logistics once their date is past: check-in, pickup ready, out for "
+    "delivery, appointment reminders, one-time codes, sign-in links\n"
+    '- Surveys, feedback requests, "verify your account" or "log in to keep'
+    ' your account" nags\n'
+    "\n"
+    "When unsure whether something is a record worth keeping, keep it and "
+    "give a low confidence.\n"
+)
+
+
+_KEEP_OR_DELETE_ASK = (
+    "Answer with the category, how long this kind of email stays useful "
+    "(minutes, days or forever), whether it is marketing, whether to delete "
+    "it today, and your confidence in that delete/keep decision."
+)
+
+
+def keep_or_delete_messages(
+    email: Email, signals: str = "", owner: str = ""
+) -> list[dict[str, str]]:
+    """Ask whether the owner would keep ``email`` today, judging by its kind and age.
+
+    ``owner`` is the mailbox's address, so mail the owner sent from another
+    address (work, say) is recognised as theirs.
+    """
+    signal_line = f"Automated checks: {signals}\n" if signals else ""
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You help someone clear out an old mailbox"
+                + (f" ({owner})" if owner else "")
+                + ". For each email, decide whether they would want to keep it "
+                "today or delete it."
+            ),
+        },
+        {
+            "role": "user",
+            "content": _KEEP_OR_DELETE_RULES
+            + f"""
+Email ({age_band(email)}):
+From: {email.sender}
+Subject: {email.subject}
+Body: {truncate_symmetric(email.body)}
+
+{signal_line}"""
+            + _KEEP_OR_DELETE_ASK,
+        },
+    ]
+
+
+def question_messages(
+    email: Email, signals: str, question: str, owner: str = ""
+) -> list[dict[str, str]]:
+    """The prompt for ``config.ai_question``."""
+    if question == "keep_or_delete":
+        return keep_or_delete_messages(email, signals, owner)
+    return ai_messages(email, signals)
+
+
 def ai_messages(email: Email, signals: str = "") -> list[dict[str, str]]:
     """Chat messages asking the model to classify ``email``.
 
@@ -365,10 +498,12 @@ def decision_from_classification(
     """Delete only when marked marketing at or above the confidence threshold."""
     if classification is None:
         return _ai_keep(email, model)
-    if (
-        classification.is_marketing
-        and classification.confidence >= config.ai_confidence_threshold
-    ):
+    wants_delete = (
+        classification.delete
+        if classification.delete is not None
+        else classification.is_marketing
+    )
+    if wants_delete and classification.confidence >= config.ai_confidence_threshold:
         decision = Decision.DELETE
     else:
         decision = Decision.KEEP
@@ -399,7 +534,10 @@ def _local_verdicts(
     emails: list[Email], config: Config, signals: list[str]
 ) -> Verdicts:
     """The MLX model's verdicts; a failed call fails every email."""
-    messages = [ai_messages(e, sig) for e, sig in zip(emails, signals, strict=True)]
+    messages = [
+        question_messages(e, sig, config.ai_question, config.email)
+        for e, sig in zip(emails, signals, strict=True)
+    ]
     try:
         if len(messages) == 1:  # plain generation is ~10% faster than a batch
             responses = [generate_text(config.model_name, messages[0], AI_MAX_TOKENS)]
@@ -433,9 +571,13 @@ def _uncached_verdicts(
     if model == LOCAL_MODEL:
         return _local_verdicts(emails, config, signals)
     verdicts = claude_backend.classify_many(
-        [ai_messages(e, sig) for e, sig in zip(emails, signals, strict=True)],
+        [
+            question_messages(e, sig, config.ai_question, config.email)
+            for e, sig in zip(emails, signals, strict=True)
+        ],
         model=model,
         effort=config.claude_effort,
+        question=config.ai_question,
     )
     for email, verdict in zip(emails, verdicts, strict=True):
         if isinstance(verdict, Exception):
@@ -461,16 +603,23 @@ def _verdicts(
     else:
         model_id, effort = model, config.claude_effort
     keys = [
-        verdict_key(model_id, effort, ai_messages(e, sig))
+        verdict_key(
+            model_id,
+            effort,
+            question_messages(e, sig, config.ai_question, config.email),
+        )
         for e, sig in zip(emails, signals, strict=True)
     ]
     verdicts: Verdicts = [None] * len(emails)
     missing = []
     for i, key in enumerate(keys):
         if (hit := cache.get(key)) is not None:
-            verdicts[i] = AIClassificationResponse(**hit)
-        else:
-            missing.append(i)
+            try:
+                verdicts[i] = AIClassificationResponse(**hit)
+            except ValueError:  # unreadable entry: ask again
+                missing.append(i)
+            continue
+        missing.append(i)
     if missing:
         fresh = _uncached_verdicts(
             model, [emails[i] for i in missing], config, [signals[i] for i in missing]
@@ -478,7 +627,7 @@ def _verdicts(
         for i, verdict in zip(missing, fresh, strict=True):
             verdicts[i] = verdict
             if isinstance(verdict, AIClassificationResponse):
-                cache.put(keys[i], verdict.is_marketing, verdict.confidence)
+                cache.put(keys[i], verdict.model_dump(exclude_none=True))
     if len(missing) < len(emails):
         logger.info(
             "%s: %s of %s verdicts from the cache",

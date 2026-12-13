@@ -155,6 +155,14 @@ def check_ai_backend(config: Config, use_ai: bool) -> None:
             f"AI: Claude ({config.claude_model}, effort {config.claude_effort}); "
             "undecided emails are sent to the Anthropic API"
         )
+    click.echo(
+        "AI question: "
+        + (
+            "keep or delete, given the email's kind and age"
+            if config.ai_question == "keep_or_delete"
+            else "is it marketing?"
+        )
+    )
     if config.ai_cache_path:
         click.echo(f"AI verdicts cached in {config.ai_cache_path}")
 

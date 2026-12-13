@@ -177,7 +177,7 @@ class TestCache:
     def test_file_holds_no_email_text_and_survives_a_torn_line(self, tmp_path):
         path = tmp_path / "cache.jsonl"
         cache = ai_cache.VerdictCache(path)
-        cache.put("k1", True, 0.9)
+        cache.put("k1", {"is_marketing": True, "confidence": 0.9})
         with path.open("a") as f:
             f.write('{"key": "k2", "is_mark')  # crash mid-write
         reloaded = ai_cache.VerdictCache(path)

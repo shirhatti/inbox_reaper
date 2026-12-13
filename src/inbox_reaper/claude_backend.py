@@ -63,14 +63,26 @@ def _client() -> "anthropic.Anthropic":
 
 
 def classify(
-    messages: list[dict[str, str]], model: str, effort: str
+    messages: list[dict[str, str]],
+    model: str,
+    effort: str,
+    question: str = "marketing",
 ) -> "AIClassificationResponse | None":
     """Classify one email; ``None`` when Claude refuses or gives no answer.
 
     ``messages`` is :func:`inbox_reaper.agents.ai_messages`: a system message
     followed by the user message. API errors propagate to the caller.
     """
-    from .agents import AIClassificationResponse  # noqa: PLC0415 - import cycle
+    from .agents import (  # noqa: PLC0415 - import cycle
+        AIClassificationResponse,
+        KeepOrDeleteResponse,
+    )
+
+    schema: type[AIClassificationResponse | KeepOrDeleteResponse] = (
+        KeepOrDeleteResponse
+        if question == "keep_or_delete"
+        else AIClassificationResponse
+    )
 
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     response = _client().messages.parse(
@@ -86,7 +98,7 @@ def classify(
             ],
         ),
         output_config=cast("OutputConfigParam", {"effort": effort}),
-        output_format=AIClassificationResponse,
+        output_format=schema,
     )
     if response.stop_reason != "end_turn":
         logger.warning(
@@ -95,11 +107,17 @@ def classify(
             response._request_id,
         )
         return None
-    return response.parsed_output
+    parsed = response.parsed_output
+    if isinstance(parsed, KeepOrDeleteResponse):
+        return parsed.as_classification()
+    return parsed if isinstance(parsed, AIClassificationResponse) else None
 
 
 def classify_many(
-    messages_list: list[list[dict[str, str]]], model: str, effort: str
+    messages_list: list[list[dict[str, str]]],
+    model: str,
+    effort: str,
+    question: str = "marketing",
 ) -> list["AIClassificationResponse | Exception | None"]:
     """Classify several emails concurrently, in input order.
 
@@ -111,7 +129,7 @@ def classify_many(
         messages: list[dict[str, str]],
     ) -> "AIClassificationResponse | Exception | None":
         try:
-            return classify(messages, model, effort)
+            return classify(messages, model, effort, question)
         except Exception as e:
             return e
 

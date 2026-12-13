@@ -101,6 +101,9 @@ class Config(BaseModel):
     )
     # A cascade model settles an email only at or above this confidence
     escalate_below: float = Field(default=0.9, ge=0.0, le=1.0)
+    # What the AI is asked: "marketing" (is it marketing?) or "keep_or_delete"
+    # (is it worth keeping as a record or a personal message, given its age?)
+    ai_question: Literal["marketing", "keep_or_delete"] = "keep_or_delete"
     # AI verdicts cached here (JSONL of hashes and verdicts), so an email is
     # never paid for twice by the same model; None: no cache
     ai_cache_path: str | None = None

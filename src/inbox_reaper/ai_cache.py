@@ -6,7 +6,7 @@ signals gets the same answer back, whether from an interrupted dry run, the
 next batch, or the re-check before a delete. A change to the prompt, the
 signals (say, a retrained combiner) or the model is simply a cache miss.
 
-The file is append-only JSONL (one ``{"key", "is_marketing", "confidence"}``
+The file is append-only JSONL (one ``{"key", "is_marketing", "confidence", ...}``
 per line), written as each verdict arrives, so stopping at any point keeps
 everything already paid for. It holds no email text, only hashes.
 """
@@ -41,10 +41,11 @@ class VerdictCache:
             for line in path.read_text().splitlines():
                 try:
                     row = json.loads(line)
-                    self._entries[row["key"]] = {
-                        "is_marketing": bool(row["is_marketing"]),
-                        "confidence": float(row["confidence"]),
-                    }
+                    key = row.pop("key")
+                    if not isinstance(row.get("is_marketing"), bool):
+                        continue
+                    float(row["confidence"])
+                    self._entries[key] = row
                 except (ValueError, KeyError, TypeError):
                     continue  # e.g. a line cut short by a crash
         self.hits = 0
@@ -62,8 +63,10 @@ class VerdictCache:
                 self.hits += 1
             return found
 
-    def put(self, key: str, is_marketing: bool, confidence: float) -> None:
-        entry = {"is_marketing": is_marketing, "confidence": confidence}
+    def put(self, key: str, entry: dict[str, Any]) -> None:
+        """Store a verdict (``is_marketing``, ``confidence`` and, for the
+        keep-or-delete question, ``delete``, ``lifetime``, ``category``)."""
+        entry = dict(entry)
         with self._lock:
             if key in self._entries:
                 return
