@@ -720,21 +720,31 @@ class ReviewService:
             job = Job("train", 0, message="training the combiner")
 
         async def work() -> None:
+            from . import ai_labels  # noqa: PLC0415
             from .labeling import train_combiner  # noqa: PLC0415
 
+            labels = self.training.labels()
+            ai_examples = ai_labels.load(
+                self.config.ai_labels_path if self.config else None,
+                exclude=set(labels),
+            )
             combiner = await asyncio.to_thread(
                 train_combiner,
                 self.training.samples(),
-                [self.training.labels()],
+                [labels],
                 self.config,
+                ai_examples=ai_examples,
             )
             combiner.save(self.training.combiner_path)
             self.ops.set_combiner(self.training.combiner_path)
             self.combiner_path = str(self.training.combiner_path)
             m = combiner.metrics
             job.message = (
-                f"trained on {combiner.trained_on} emails: "
-                f"{m['false_deletes']:.0f} wrong deletes in cross-validation, "
+                f"trained on {combiner.trained_on} emails"
+                + (f" ({len(ai_examples)} labelled by the AI)" if ai_examples else "")
+                + ": "
+                f"{m.get('hand_false_deletes', m['false_deletes']):.0f} wrong deletes "
+                "of your labels in cross-validation, "
                 f"{m['deletes_caught']:.0f}/{m['delete_examples']:.0f} "
                 "deletable caught; "
                 "used from the next batch"

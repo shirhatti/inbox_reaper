@@ -31,6 +31,9 @@ class TrainingExample(BaseModel):
     features: FeatureVector
     label: Decision
     weight: float = 1.0
+    # A hand label: the delete threshold always sits above every held-out
+    # strict keep. AI labels (strict=False) only count toward the budget.
+    strict: bool = True
 
 
 class Combiner(BaseModel):
@@ -123,13 +126,15 @@ def _thresholds(
     w: np.ndarray,
     max_missed: float,
     max_false_delete: float,
+    strict: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """(keep_threshold, delete_threshold) for probabilities ``p`` and labels ``y``.
 
     The delete threshold sits just above the highest-scoring keep-labelled
     emails until the weight of keeps left above it fits ``max_false_delete``
     (a share of total keep weight; 0 means above every keep). It can reach
-    1.0, which disables confident deletes entirely.
+    1.0, which disables confident deletes entirely. It also sits above every
+    keep marked ``strict`` (hand labels), whatever the budget.
     """
     keep_p, keep_w = p[y == 0], w[y == 0]
     budget = max_false_delete * keep_w.sum()
@@ -140,6 +145,9 @@ def _thresholds(
         if above > budget:
             delete_threshold = float(min(1.0, keep_p[i] + 1e-6))
             break
+    if strict is not None and (strict & (y == 0)).any():
+        top_strict = float(p[strict & (y == 0)].max())
+        delete_threshold = max(delete_threshold, min(1.0, top_strict + 1e-6))
     keep_threshold = 0.0
     for t in np.unique(p):
         bucket = p <= t
@@ -200,6 +208,7 @@ def train(
     x = np.array([[e.features.get(n, 0.0) for n in names] for e in examples])
     y = np.array([e.label == Decision.DELETE for e in examples], dtype=float)
     w = np.array([e.weight for e in examples], dtype=float)
+    strict = np.array([e.strict for e in examples], dtype=bool)
 
     held_out = np.zeros(len(examples))
     decided_delete = np.zeros(len(examples), dtype=bool)
@@ -214,13 +223,15 @@ def train(
             continue
         held_out[test] = _predict(_fit(x[tr], y[tr], w[tr], l2), x[test])
         inner = _cv_probabilities(x[tr], y[tr], w[tr], l2, folds, seed + i + 1)
-        lo, hi = _thresholds(inner, y[tr], w[tr], max_missed, max_false_delete)
+        lo, hi = _thresholds(
+            inner, y[tr], w[tr], max_missed, max_false_delete, strict[tr]
+        )
         decided_delete[test] = held_out[test] >= hi
         decided_keep[test] = held_out[test] <= lo
 
     # Deployed thresholds: from the pooled held-out probabilities of all data
     keep_threshold, delete_threshold = _thresholds(
-        held_out, y, w, max_missed, max_false_delete
+        held_out, y, w, max_missed, max_false_delete, strict
     )
 
     deletes = y == 1
@@ -231,6 +242,9 @@ def train(
         "keep_examples": float((~deletes).sum()),
         "delete_examples": float(deletes.sum()),
         "false_deletes": false_deletes,
+        # Wrong deletes of hand-labelled keeps (the rest contradict the AI)
+        "hand_false_deletes": float((decided_delete & ~deletes & strict).sum()),
+        "hand_examples": float(strict.sum()),
         "deletes_caught": true_deletes,
         "delete_precision": (
             true_deletes / (true_deletes + false_deletes)

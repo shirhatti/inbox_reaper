@@ -107,6 +107,9 @@ class Config(BaseModel):
     # AI verdicts cached here (JSONL of hashes and verdicts), so an email is
     # never paid for twice by the same model; None: no cache
     ai_cache_path: str | None = None
+    # AI verdicts recorded here with each email's features (no text), as
+    # training data for the combiner; None: not recorded
+    ai_labels_path: str | None = None
 
     # Email settings
     email: str = ""

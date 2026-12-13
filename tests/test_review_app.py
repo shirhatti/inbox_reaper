@@ -345,7 +345,7 @@ class TestTraining:
         service.start_training()
         service.wait()
         assert service.job.error is None, service.job.error
-        assert "wrong deletes in cross-validation" in service.job.message
+        assert "wrong deletes of your labels in cross-validation" in service.job.message
         path = service.training.combiner_path
         assert path.exists() and ops.combiner == path
         info = service.snapshot()

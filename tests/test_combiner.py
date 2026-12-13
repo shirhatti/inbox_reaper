@@ -129,3 +129,43 @@ class TestPrecisionFirstThresholds:
             if m["deletes_caught"] + m["false_deletes"]
             else 1.0
         )
+
+
+class TestHandLabelsStayStrict:
+    def test_budget_never_reaches_a_strict_keep(self):
+        p = np.array([0.99, 0.95, 0.9, 0.2])
+        y = np.array([0.0, 0.0, 1.0, 0.0])
+        w = np.ones(4)
+        # A budget of half the keep weight would put the threshold below 0.99...
+        _, hi = _thresholds(p, y, w, 0.1, 0.5)
+        assert hi < 0.99
+        # ...unless that keep is a hand label
+        strict = np.array([True, False, False, False])
+        _, hi = _thresholds(p, y, w, 0.1, 0.5, strict)
+        assert hi > 0.99
+
+    def test_many_ai_labels_widen_what_is_decided(self):
+        def clean(n: int, seed: int, **update) -> list[TrainingExample]:
+            # Separable: "bulk" mail is always deletable, the rest mixed
+            rng = random.Random(seed)
+            out = []
+            for _ in range(n):
+                bulk = rng.random() < 0.5
+                delete = bulk or rng.random() < 0.3
+                out.append(
+                    TrainingExample(
+                        features={"bulk": float(bulk), "noise": rng.random()},
+                        label=Decision.DELETE if delete else Decision.KEEP,
+                        **update,
+                    )
+                )
+            return out
+
+        hand = clean(40, seed=1)
+        ai = clean(1500, seed=2, weight=0.25, strict=False)
+        alone = train(hand)
+        both = train(hand + ai, max_false_delete=0.01)
+        assert both.metrics["hand_false_deletes"] == 0
+        assert both.metrics["deletes_caught"] / both.metrics["delete_examples"] > (
+            alone.metrics["deletes_caught"] / alone.metrics["delete_examples"]
+        )

@@ -468,7 +468,12 @@ async def classify_email(
             reason=FilterReason.COMBINER,
             confidence=p_delete if verdict == Decision.DELETE else 1 - p_delete,
         )
-    return await ai(email, describe_features(features))
+    decision = await ai(email, describe_features(features))
+    if config.ai_labels_path:
+        from . import ai_labels  # noqa: PLC0415
+
+        ai_labels.record(config.ai_labels_path, decision, features, config.ai_question)
+    return decision
 
 
 async def process_email_node(state: StreamingState) -> StreamingState:

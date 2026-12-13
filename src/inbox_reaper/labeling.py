@@ -314,8 +314,17 @@ def train_combiner(
     config: Config,
     rules: RuleSet | None = None,
     history: MailboxHistory | None = None,
+    ai_examples: list[TrainingExample] | None = None,
 ) -> Combiner:
-    return train(training_examples(samples, label_sets, config, rules, history))
+    """Train on the hand labels, plus AI verdicts when given.
+
+    With AI examples the delete threshold may still leave 1% of AI-keep
+    weight above it (AI labels are noisy), but never a hand-labelled keep.
+    """
+    examples = training_examples(samples, label_sets, config, rules, history)
+    if not ai_examples:
+        return train(examples)
+    return train(examples + ai_examples, max_false_delete=0.01)
 
 
 # ---------------------------------------------------------------------------

@@ -70,6 +70,12 @@ def build_config(
         merged_config["ai_cache_path"] = str(
             account_dir(merged_config["email"]) / "ai-cache.jsonl"
         )
+    if merged_config.get("email") and not merged_config.get("ai_labels_path"):
+        from .review_app import account_dir  # noqa: PLC0415
+
+        merged_config["ai_labels_path"] = str(
+            account_dir(merged_config["email"]) / "ai-labels.jsonl"
+        )
 
     # Validate required fields
     if require_email and not merged_config.get("email"):
