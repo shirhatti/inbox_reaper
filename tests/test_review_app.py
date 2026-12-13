@@ -1,6 +1,7 @@
 """Tests for the batch review web app (fake mailbox, no IMAP)."""
 
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -373,6 +374,135 @@ class TestTraining:
             assert status == 200 and label["labeler"] == "human"
             assert call(srv, "/api/training/train", {})[0] == 400  # too few labels
             assert call(srv, "/api/training/samples", token=False)[0] == 403
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Unsubscribe list
+# ---------------------------------------------------------------------------
+
+UNSUB = {
+    "a": {"https": ["https://a.example/u"], "mailto": [], "one_click": True},
+    "b": {"https": [], "mailto": ["mailto:out@b.example"], "one_click": False},
+}
+
+
+class UnsubOps(FakeOps):
+    """Proposed deletes (even UIDs) come from three senders like a real report:
+    a (UIDs 2, 6, 10, ...) and b (4, 12, ...) with links, c (8, ...) without."""
+
+    @staticmethod
+    def row(uid: str, operation: str) -> dict:
+        n = int(uid)
+        who = "a" if n % 4 == 2 else "b" if n % 8 == 4 else "c"
+        return {
+            "uid": uid,
+            "operation": operation,
+            "reason": "combiner",
+            "date": "2015-01-01T00:00:00+00:00",
+            "sender": f"{who.upper()} News <News@{who}.example>",
+            "subject": f"Deal {uid}",
+            "unsubscribe": UNSUB.get(who),
+        }
+
+    async def dry_run(self, uids_path: Path, report_path: Path) -> None:
+        rows = [
+            self.row(u, "delete" if int(u) % 2 == 0 else "keep")
+            for u in read_uids(uids_path)
+        ]
+        write_rows(report_path, rows)
+
+    async def delete(self, uids_path: Path, report_path: Path) -> None:
+        uids = read_uids(uids_path)
+        self.deleted_calls.append(uids)
+        self.uids -= {int(u) for u in uids}
+        write_rows(report_path, [self.row(u, "delete") for u in uids])
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Fail the test if anything opens a network connection."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the app must never contact an unsubscribe URL")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+
+
+class TestUnsubscribe:
+    def test_preview_lists_proposed_deletes_by_sender(self, tmp_path, no_network):
+        service = make_service(tmp_path, UnsubOps(n=16))
+        batch = ready_batch(service, size=16)
+        data = service.unsubscribe(batch.id)
+        assert data["source"] == "proposed"
+        senders = data["senders"]
+        # a: 2, 6, 10, 14; b: 4, 12; c (8, 16) has no link and is only counted
+        assert [(s["address"], s["count"]) for s in senders] == [
+            ("news@a.example", 4),
+            ("news@b.example", 2),
+        ]
+        assert senders[0]["https"] == ["https://a.example/u"]
+        assert senders[0]["one_click"] is True
+        assert senders[1]["mailto"] == ["mailto:out@b.example"]
+        assert (data["without_links"], data["without_links_emails"]) == (1, 2)
+
+    def test_after_delete_counts_only_deleted_and_persists(self, tmp_path, no_network):
+        service = make_service(tmp_path, UnsubOps(n=16))
+        batch = ready_batch(service, size=16)
+        service.delete(batch.id, ["2", "4", "6"])  # keep a's 10, 14 and b's 12
+        service.wait()
+        assert service.job.error is None, service.job.error
+        saved = service.store.dir(batch.id) / "unsubscribe.json"
+        assert saved.exists()
+        data = service.unsubscribe(batch.id)
+        assert data["source"] == "deleted"
+        assert [(s["address"], s["count"]) for s in data["senders"]] == [
+            ("news@a.example", 2),
+            ("news@b.example", 1),
+        ]
+        # Survives a restart
+        again = make_service(tmp_path, UnsubOps(n=16))
+        assert again.unsubscribe(batch.id) == data
+
+    def test_stored_rows_are_rechecked(self, tmp_path):
+        service = make_service(tmp_path, UnsubOps(n=4))
+        batch = ready_batch(service, size=4)
+        write_rows(
+            service.store.dir(batch.id) / "report.jsonl",
+            [
+                {
+                    "uid": "2",
+                    "operation": "delete",
+                    "sender": "x@evil.example",
+                    "unsubscribe": {
+                        "https": ["javascript:alert(1)", "http://x.example"],
+                        "mailto": ["https://not-a-mailto.example"],
+                        "one_click": True,
+                    },
+                }
+            ],
+        )
+        data = service.unsubscribe(batch.id)
+        assert data["senders"] == [] and data["without_links"] == 1
+
+    def test_unsubscribe_over_http(self, tmp_path):
+        srv = ReviewServer(
+            make_service(tmp_path, UnsubOps(n=8)),
+            {"email": "me@example.com", "batch_size": 8, "ai": False, "categories": []},
+        )
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert call(srv, "/api/batches", {"size": 8})[0] == 200
+            srv.service.wait()
+            status, data = call(srv, "/api/batches/1/unsubscribe")
+            assert status == 200 and data["source"] == "proposed"
+            assert data["senders"][0]["address"] == "news@a.example"
+            assert call(srv, "/api/batches/1/unsubscribe", token=False)[0] == 403
+            assert call(srv, "/api/batches/9/unsubscribe")[0] == 404
         finally:
             srv.shutdown()
             srv.server_close()

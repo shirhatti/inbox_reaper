@@ -37,6 +37,7 @@ from .imap_client import AsyncIMAPClient, IMAPConnectionError
 from .oauth_flow import refresh_if_expiring
 from .rules import RuleLearner, RuleSet
 from .state import Config, Decision, Email, EmailDecision, FilterReason
+from .unsubscribe import report_field
 
 logger = logging.getLogger(__name__)
 
@@ -598,6 +599,8 @@ async def run_streaming_pipeline(config: Config):
                             "date": email.date.isoformat(),
                             "sender": email.sender,
                             "subject": email.subject,
+                            # Links for the review app's unsubscribe list
+                            "unsubscribe": report_field(email.unsubscribe),
                         }
                     )
                 if op == "delete":

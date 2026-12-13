@@ -10,6 +10,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field
 
 from .timeutil import utcnow
+from .unsubscribe import Unsubscribe
 
 
 class Decision(StrEnum):
@@ -53,6 +54,9 @@ class Email(BaseModel):
     attachments: list[str] = Field(default_factory=list)
     # True when the message carries a List-Unsubscribe header (bulk mail)
     has_list_unsubscribe: bool = False
+    # Its https/mailto links, listed in the review app for you to click.
+    # Never sent to an AI model, and never fetched by inbox-reaper itself.
+    unsubscribe: Unsubscribe | None = None
     # Selected headers (lowercased name -> value; repeats joined by newlines)
     headers: dict[str, str] = Field(default_factory=dict)
     # Link destinations from the HTML and text bodies (Safe Links unwrapped)

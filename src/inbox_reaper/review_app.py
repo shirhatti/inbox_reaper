@@ -13,6 +13,10 @@
    every email before it goes, and afterwards the INBOX is searched to verify
    that the deleted UIDs are gone.
 
+After a delete, the batch's **unsubscribe list** groups the deleted emails
+by sender with each sender's ``List-Unsubscribe`` links. The app only shows
+them: it never fetches or POSTs an unsubscribe URL; clicking one is yours.
+
 A **Train** tab builds the combiner for a new mailbox without the command
 line: sample emails (read-only), label them one at a time, and train. The
 trained combiner is saved in the account directory and used from the next
@@ -48,6 +52,7 @@ from pydantic import BaseModel, Field
 
 from .state import Config, Decision, Email
 from .timeutil import utcnow
+from .unsubscribe import sender_list
 
 logger = logging.getLogger(__name__)
 
@@ -160,10 +165,40 @@ class ReviewStore:
         return path
 
     def report_rows(self, batch_id: int) -> list[dict[str, Any]]:
-        path = self.dir(batch_id) / "report.jsonl"
+        return self.rows(batch_id, "report.jsonl")
+
+    def rows(self, batch_id: int, name: str) -> list[dict[str, Any]]:
+        path = self.dir(batch_id) / name
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+    def save_unsubscribe(self, batch_id: int) -> dict[str, Any]:
+        """Unsubscribe list of the emails the batch deleted, saved beside it."""
+        deleted = [
+            r
+            for r in self.rows(batch_id, "deleted.jsonl")
+            if r.get("operation") == "delete"
+        ]
+        data = {"batch_id": batch_id, "source": "deleted", **sender_list(deleted)}
+        path = self.dir(batch_id) / "unsubscribe.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        tmp.replace(path)
+        return data
+
+    def unsubscribe(self, batch: "Batch") -> dict[str, Any]:
+        """The saved list after a delete; before it, the proposed deletes'."""
+        path = self.dir(batch.id) / "unsubscribe.json"
+        if path.exists():
+            return dict(json.loads(path.read_text()))
+        if batch.status == BatchStatus.DONE:
+            return self.save_unsubscribe(batch.id)
+        proposed = [
+            r for r in self.report_rows(batch.id) if r.get("operation") == "delete"
+        ]
+        source = "proposed" if batch.status == BatchStatus.READY else None
+        return {"batch_id": batch.id, "source": source, **sender_list(proposed)}
 
     def totals(self) -> dict[str, int]:
         done = [b for b in self.state.batches if b.status == BatchStatus.DONE]
@@ -499,6 +534,7 @@ class ReviewService:
             )
         _, inbox = await self.ops.inbox()
         with self.store.lock:
+            self.store.save_unsubscribe(batch.id)
             batch.deleted = len(deleted)
             batch.remaining = len(marked & inbox)
             batch.inbox_after = len(inbox)
@@ -631,6 +667,11 @@ class ReviewService:
         except KeyError:
             raise RejectedError(f"no batch {batch_id}") from None
 
+    def unsubscribe(self, batch_id: int) -> dict[str, Any]:
+        """Per-sender unsubscribe links for a batch (shown, never visited)."""
+        with self.store.lock:
+            return self.store.unsubscribe(self._batch(batch_id))
+
     def snapshot(self) -> dict[str, Any]:
         with self.store.lock:
             state = self.store.state
@@ -749,14 +790,20 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, service.snapshot())
         elif parts == ["api", "training", "samples"]:
             self._json(HTTPStatus.OK, service.training_samples())
-        elif parts[:2] == ["api", "batches"] and parts[3:] == ["report"]:
+        elif parts[:2] == ["api", "batches"] and parts[3:] in (
+            ["report"],
+            ["unsubscribe"],
+        ):
             try:
                 batch_id = int(parts[2])
                 service._batch(batch_id)
             except (ValueError, RejectedError):
                 self._error(HTTPStatus.NOT_FOUND, "no such batch")
                 return
-            self._json(HTTPStatus.OK, service.store.report_rows(batch_id))
+            if parts[3] == "report":
+                self._json(HTTPStatus.OK, service.store.report_rows(batch_id))
+            else:
+                self._json(HTTPStatus.OK, service.unsubscribe(batch_id))
         else:
             self._error(HTTPStatus.NOT_FOUND, "not found")
 

@@ -134,6 +134,8 @@ table.emails td.num { font-variant-numeric: tabular-nums; white-space: nowrap; c
 .state-btns button { padding: 2px 8px; font-size: 12px; }
 .hidden { display: none !important; }
 .note { font-size: 12px; color: var(--ink-2); }
+a.unsub { color: var(--approved); white-space: nowrap; margin-right: 10px; }
+td.links { line-height: 1.9; }
 details.rules summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 details.rules ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: var(--ink-2); }
 @media (max-width: 700px) {
@@ -181,8 +183,17 @@ details.rules ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: 
   </section>
   <section class="card" id="history-card">
     <div class="row"><b>Batches</b><span class="muted small" id="totals"></span></div>
-    <div style="overflow-x:auto"><table class="hist"><thead><tr><th>#</th><th>UIDs</th><th>Status</th><th>Emails</th><th>Proposed</th><th>Marked</th><th>Deleted</th><th>Finished</th></tr></thead>
+    <div style="overflow-x:auto"><table class="hist"><thead><tr><th>#</th><th>UIDs</th><th>Status</th><th>Emails</th><th>Proposed</th><th>Marked</th><th>Deleted</th><th>Finished</th><th>Unsubscribe</th></tr></thead>
       <tbody id="history"></tbody></table></div>
+  </section>
+  <section class="card hidden" id="unsub-card">
+    <div class="row"><b id="unsub-title">Unsubscribe</b><span class="muted small" id="unsub-note"></span>
+      <button id="unsub-close" style="margin-left:auto">Close</button></div>
+    <p class="muted small" style="margin:6px 0 8px">Links from the senders' <code>List-Unsubscribe</code> headers, most emails first.
+      Inbox Reaper never opens them for you: a link opens in a new tab only when you click it, and an email link
+      starts a message in your mail app that you send yourself. Only unsubscribe from senders you recognize.</p>
+    <div style="overflow-x:auto"><table class="hist"><thead><tr><th>Sender</th><th>Emails</th><th>Unsubscribe</th></tr></thead>
+      <tbody id="unsub-rows"></tbody></table></div>
   </section>
 
   <section class="card hidden" id="flow-card">
@@ -657,9 +668,46 @@ function renderHistory() {
     h("td", { title: b.error || "" }, STATUS[b.status] + (b.error ? ` (${b.error})` : "")),
     h("td", {}, b.size || ""), h("td", {}, b.proposed || ""), h("td", {}, b.marked || ""),
     h("td", {}, b.status === "done" ? b.deleted + (b.remaining ? ` (${b.remaining} still there)` : "") : ""),
-    h("td", { class: "small" }, fmtDate(b.finished_at)))));
-  if (!STATE.batches.length) $("history").append(h("tr", {}, h("td", { colspan: 8, class: "muted" }, "No batches yet.")));
+    h("td", { class: "small" }, fmtDate(b.finished_at)),
+    h("td", {}, (b.status === "done" && b.deleted) || b.status === "ready"
+      ? h("button", { onclick: () => showUnsub(b.id), title: b.status === "ready"
+          ? "Senders of this batch's proposed deletes" : "Senders of the emails this batch deleted" },
+          b.status === "ready" ? "Preview" : "Show")
+      : ""))));
+  if (!STATE.batches.length) $("history").append(h("tr", {}, h("td", { colspan: 9, class: "muted" }, "No batches yet.")));
 }
+
+// ---------- unsubscribe list (links are shown, never fetched: opening one is the user's click) ----------
+let unsubShownFor = null;
+const SAFE_LINK = /^(https:\/\/|mailto:)/i;
+function unsubLink(url, oneClick) {
+  if (!SAFE_LINK.test(url)) return null;
+  let label = "email to unsubscribe";
+  if (/^https:/i.test(url)) {
+    try { label = `unsubscribe at ${new URL(url).hostname}`; } catch { return null; }
+  }
+  return h("a", { class: "unsub", href: url, target: "_blank", rel: "noopener noreferrer", title: url },
+    label, oneClick && /^https:/i.test(url) ? h("span", { class: "chip", style: "margin-left:4px" }, "one-click") : null);
+}
+async function showUnsub(batchId) {
+  let data;
+  try { data = await api(`/api/batches/${batchId}/unsubscribe`); }
+  catch (e) { banner("err", e.message); return; }
+  unsubShownFor = batchId;
+  const src = data.source === "proposed" ? "proposed deletes" : "deleted emails";
+  $("unsub-title").textContent = `Unsubscribe · batch ${batchId}`;
+  const others = data.without_links
+    ? ` · ${data.without_links} more sender${data.without_links === 1 ? "" : "s"} (${data.without_links_emails} emails) had no unsubscribe link` : "";
+  $("unsub-note").textContent = `${data.senders.length} sender${data.senders.length === 1 ? "" : "s"} of ${src} with a link${others}`;
+  $("unsub-rows").replaceChildren(...data.senders.map((s) => h("tr", {},
+    h("td", { title: s.address }, s.sender || s.address),
+    h("td", {}, s.count),
+    h("td", { class: "links" }, ...[...s.https, ...s.mailto].map((u) => unsubLink(u, s.one_click))))));
+  if (!data.senders.length) $("unsub-rows").append(h("tr", {}, h("td", { colspan: 3, class: "muted" },
+    `No ${src} carried an unsubscribe link.`)));
+  $("unsub-card").classList.remove("hidden");
+}
+$("unsub-close").addEventListener("click", () => $("unsub-card").classList.add("hidden"));
 
 function showReview(show) {
   for (const id of ["flow-card", "panel", "stats"]) $(id).classList.toggle("hidden", !show);
@@ -682,6 +730,10 @@ async function sync() {
     job.kind === "delete" ? `Batch ${job.batch_id}: ${job.message}. Start the next batch when you're ready.`
     : job.kind === "dry_run" ? `Batch ${job.batch_id} ready: ${job.message}. Mark what to delete below.`
     : job.kind === "sample" ? `Sampling: ${job.message}.` : `Combiner ${job.message}.`);
+  if (job && job.kind === "delete" && !job.running && !job.error && unsubShownFor !== job.batch_id) {
+    const done = STATE.batches.find((b) => b.id === job.batch_id);
+    if (done && done.status === "done" && done.deleted) showUnsub(job.batch_id);
+  }
   $("no-combiner").classList.toggle("hidden", STATE.combiner_active);
   $("account").textContent = `${BOOT.email} · AI ${BOOT.ai ? "on" : "off"}`;
   renderTraining(job);
