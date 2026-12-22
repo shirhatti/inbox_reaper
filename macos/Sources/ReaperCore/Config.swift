@@ -40,7 +40,7 @@ public struct Config: Codable, Sendable {
     public var email: String
     public var provider: Provider?  // set when the address alone does not tell
     public var plan: AIPlan = .claude
-    public var localModel = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+    public var localModel = "mlx-community/Qwen3.5-4B-MLX-4bit"
     public var effort = "low"
     /// A model settles an email only at or above this confidence, unless it's the last.
     public var escalateBelow = 0.9

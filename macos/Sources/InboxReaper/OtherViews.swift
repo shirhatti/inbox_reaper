@@ -246,10 +246,9 @@ struct AISettings: View {
                     Picker("Who decides", selection: $service.config.plan) {
                         ForEach(AIPlan.allCases) { Text($0.title).tag($0) }
                     }
-                    Picker("Model on this Mac", selection: $service.config.localModel) {
-                        ForEach(LocalModel.choices, id: \.id) { Text($0.name).tag($0.id) }
+                    if service.config.plan.usesLocal {
+                        LabeledContent("Model on this Mac", value: LocalModel.choices[0].name)
                     }
-                    .disabled(!service.config.plan.usesLocal)
                     TextField("Emails per page", value: $service.config.batchSize, format: .number)
                     Toggle("Scan the next page while I review", isOn: $service.config.prefetch)
                 } header: {

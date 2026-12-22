@@ -10,16 +10,34 @@ import Tokenizers
 /// Asks an on-device model a yes/no question and reads the answer from the
 /// next-token probabilities, so nothing is generated. One email at a time.
 public actor LocalModel: LocalClassifier {
-    public static let choices: [(id: String, name: String)] = [
-        ("mlx-community/Llama-3.2-3B-Instruct-4bit", "Llama 3.2 3B (1.8 GB)"),
-        ("mlx-community/LFM2-8B-A1B-4bit", "LFM2 8B-A1B, mixture of experts (4.7 GB)"),
-        ("mlx-community/Qwen3-4B-4bit", "Qwen3 4B (2.3 GB)"),
+    /// `bar` is the raw Yes probability to delete at, found with `reaper-check
+    /// labels`: models differ in how sure they sound. On 125 hand-labelled
+    /// emails Qwen3.5 4B ranked as well as Claude Sonnet, within the noise.
+    /// Llama 3.2 3B, LFM2.5 8B-A1B, Gemma 4 E4B and Qwen3.5 9B did worse.
+    public static let choices: [(id: String, name: String, bar: Double)] = [
+        ("mlx-community/Qwen3.5-4B-MLX-4bit", "Qwen3.5 4B (3.1 GB)", 0.15)
     ]
+
+    /// Moves `bar` to the app's own delete bar (0.7), keeping the order.
+    static func calibrate(_ p: Double, bar: Double) -> Double {
+        func logit(_ x: Double) -> Double { log(x / (1 - x)) }
+        let x = min(max(p, 1e-6), 1 - 1e-6)
+        return 1 / (1 + exp(-(logit(x) - logit(bar) + logit(Config(email: "").deleteConfidence))))
+    }
 
     private struct Loaded: Sendable {
         var container: ModelContainer
         var yes: [Int]
         var no: [Int]
+        var shared = Prefix()
+    }
+
+    /// The start every prompt has in common (the instructions), already read
+    /// by the model. Only touched inside the container's `perform`.
+    private final class Prefix: @unchecked Sendable {
+        var tokens: [Int] = []
+        var cache: [any KVCache] = []
+        var last: [Int] = []
     }
 
     private var current: (id: String, task: Task<Loaded, Error>)?
@@ -73,30 +91,47 @@ public actor LocalModel: LocalClassifier {
 
     public func classify(_ messages: [ReaperCore.ChatMessage], model id: String) async throws -> Verdict {
         let m = try await model(id)
-        let (yes, no) = (m.yes, m.no)
+        let (yes, no, shared) = (m.yes, m.no, m.shared)
         let chat = messages.map { ["role": $0.role, "content": $0.content] }
         let pYes = try await m.container.perform { context -> Float in
-            var tokens = try context.tokenizer.applyChatTemplate(messages: chat)
-            if id.contains("Qwen3") {  // skip its thinking section
-                tokens += context.tokenizer.encode(text: "<think>\n\n</think>\n\n", addSpecialTokens: false)
+            var tokens = try context.tokenizer.applyChatTemplate(
+                messages: chat, tools: nil, additionalContext: ["enable_thinking": false])
+            // Reasoning models: an empty thinking section, so the next token is the answer
+            let end = context.tokenizer.decode(tokenIds: Array(tokens.suffix(8)))
+            if id.contains("Qwen3") || id.contains("LFM2.5-8B"), !end.contains("</think>") {
+                let close = end.contains("<think>") ? "\n</think>\n\n" : "<think>\n\n</think>\n\n"
+                tokens += context.tokenizer.encode(text: close, addSpecialTokens: false)
             }
             guard !tokens.isEmpty else { throw ReaperError("empty prompt") }
-            let cache = try context.model.newCache(parameters: nil)
             let input = MLXArray(tokens.map(Int32.init))[.newAxis]
             // All but the last token only fill the cache: evaluating it alone
             // never materialises logits for the whole prompt
-            var at = 0
-            while at < tokens.count - 1 {
-                let end = min(at + 512, tokens.count - 1)
-                _ = context.model(input[0..., at..<end], cache: cache)
-                eval(cache.flatMap { $0.innerState() })
-                at = end
+            func read(_ from: Int, _ to: Int, _ cache: [any KVCache]) {
+                var at = from
+                while at < to {
+                    let next = min(at + 512, to)
+                    _ = context.model(input[0..., at..<next], cache: cache)
+                    eval(cache.flatMap { $0.innerState() })
+                    at = next
+                }
             }
+            if shared.tokens.isEmpty || !tokens.starts(with: shared.tokens) {
+                let same = min(zip(tokens, shared.last).prefix { $0 == $1 }.count, tokens.count - 1)
+                shared.tokens = same >= 64 ? Array(tokens[..<same]) : []
+                shared.cache = try context.model.newCache(parameters: nil)
+                read(0, shared.tokens.count, shared.cache)
+            }
+            shared.last = tokens
+            let cache = shared.tokens.isEmpty ? try context.model.newCache(parameters: nil) : shared.cache.map { $0.copy() }
+            let at = tokens.count - 1
+            read(shared.tokens.count, at, cache)
             let logits = context.model(input[0..., at...], cache: cache)[0, -1].asType(.float32)
             let y = logSumExp(logits[MLXArray(yes.map(Int32.init))])
             let n = logSumExp(logits[MLXArray(no.map(Int32.init))])
             return sigmoid(y - n).item(Float.self)
         }
-        return Verdict(delete: pYes >= 0.5, confidence: Double(max(pYes, 1 - pYes)))
+        let bar = Self.choices.first { $0.id == id }?.bar ?? Config(email: "").deleteConfidence
+        let p = Self.calibrate(Double(pYes), bar: bar)
+        return Verdict(delete: p >= 0.5, confidence: max(p, 1 - p))
     }
 }

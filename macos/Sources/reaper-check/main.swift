@@ -24,6 +24,12 @@ case "local":
     }
 case "parity":
     try Check.run(input: URL(filePath: args[2]), account: args[3])
+case "labels":
+    // reaper-check labels <account folder> [model]: scores a model against hand
+    // labels, optionally saving each email's score
+    try await Check.labels(
+        account: args[2], model: args.count > 3 ? args[3] : LocalModel.choices[0].id, LocalModel(),
+        scores: args.count > 4 ? URL(filePath: args[4]) : nil)
 default:
-    print("usage: reaper-check local [model] | parity <file.jsonl> <account folder>")
+    print("usage: reaper-check local [model] | labels <account folder> [model] [scores.json] | parity <file.jsonl> <account folder>")
 }
