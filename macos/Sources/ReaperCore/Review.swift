@@ -1,0 +1,251 @@
+import Foundation
+
+public enum BatchStatus: String, Codable, Sendable {
+    case dryRun = "dry_run"
+    case ready, deleting, done, discarded, failed
+}
+
+public struct Batch: Codable, Sendable, Identifiable, Equatable {
+    public var id: Int
+    public var firstUID: Int
+    public var lastUID: Int
+    public var size = 0
+    public var uidvalidity: String?
+    public var status = BatchStatus.dryRun
+    public var createdAt = Date()
+    public var finishedAt: Date?
+    public var proposed = 0
+    public var marked = 0
+    public var deleted = 0
+    public var remaining: Int?
+    public var inboxAfter: Int?
+    public var remainingAfter: Int?
+    public var prefetched = false
+    public var error: String?
+    public var cost: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, size, uidvalidity, status, proposed, marked, deleted, remaining, prefetched, error, cost
+        case firstUID = "first_uid"
+        case lastUID = "last_uid"
+        case createdAt = "created_at"
+        case finishedAt = "finished_at"
+        case inboxAfter = "inbox_after"
+        case remainingAfter = "remaining_after"
+    }
+
+    public var isOpen: Bool { status == .dryRun || status == .ready || status == .deleting }
+}
+
+public struct ReviewState: Codable, Sendable {
+    public var version = 1
+    public var email: String
+    public var batches: [Batch] = []
+
+    public var cursor: Int {
+        batches.filter { $0.status != .discarded && $0.status != .failed }.map(\.lastUID).max() ?? 0
+    }
+    public var openBatches: [Batch] { batches.filter(\.isOpen) }
+}
+
+public enum Mark: String, Codable, Sendable { case delete, keep }
+
+// MARK: risk
+
+public enum Tier: String, CaseIterable, Sendable, Comparable {
+    case high = "High"
+    case medium = "Medium"
+    case low = "Low"
+    private var order: Int { Self.allCases.firstIndex(of: self)! }
+    public static func < (a: Tier, b: Tier) -> Bool { a.order < b.order }
+}
+
+public struct RiskPoint: Sendable, Hashable {
+    public var points: Int
+    public var why: String
+}
+
+/// A report row with what the review screen shows about it.
+public struct ReviewItem: Identifiable, Sendable {
+    public var row: ReportRow
+    public var address: String
+    public var name: String
+    public var category: String
+    public var reason: String
+    public var age: TimeInterval
+    public var points: [RiskPoint] = []
+    public var id: String { row.uid }
+    public var score: Int { points.reduce(0) { $0 + $1.points } }
+    public var tier: Tier { score >= 3 ? .high : score >= 1 ? .medium : .low }
+
+    private static let categories: [(String, Rx)] = [
+        // Surveys first: one about a credit card is still just a survey
+        ("surveys", #"survey|feedback|your opinion|opinion matters|how did we do|how was your|rate (your|us)|tell us (what|how)|review your (recent|experience)"#),
+        ("security", #"password|sign[- ]?in|log[- ]?in|verif|security|\bcode\b|2fa|two-factor|authenticat|new device"#),
+        ("financial", #"statement|payment|bank|invoice|receipt|\btax|1099|w-?2|deposit|transfer|refund|balance|transaction|autopay|billing|credit|loan"#),
+        ("records", #"reservation|itinerary|ticket|booking|appointment|insurance|policy|claim|lease|contract|offer letter|medical|prescription"#),
+        ("orders", #"order|shipped|deliver|package|tracking|return"#),
+        ("social", #"comment|liked|connection|mention|tagged|follower|notification|invited you|shared"#),
+        ("promotions", #"% off|sale\b|deal|free shipping|exclusive|save |discount|coupon|last chance|new arrivals|picks"#),
+    ].map { ($0.0, Rx($0.1, ignoreCase: true)) }
+    private static let sensitive: Set<String> = ["financial", "security", "records"]
+    private static let automated = Rx(
+        #"no[-_.]?reply|do[-_.]?not[-_.]?reply|news|notif|alert|info|hello|orders?|marketing|mail(er)?|updates?|bookings?|support|team|digest|promo|account|service"#,
+        ignoreCase: true)
+    private static let person = Rx(#"[a-z]+[._][a-z]+"#)
+    private static let from = Rx(#"^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$"#)
+
+    init(_ row: ReportRow, now: Date) {
+        self.row = row
+        let m = Self.from.groups(row.sender)
+        let addr = (m?[2] ?? row.sender).stripped.lowercased()
+        address = addr.isEmpty ? "(no sender)" : addr
+        let display = (m?[1] ?? "").stripped
+        name = display.isEmpty ? address : display
+        category = Self.categories.first { $0.1.matches(row.subject) }?.0 ?? "other"
+        age = max(0, now.timeIntervalSince(row.date))
+        reason =
+            switch (row.aiModel, row.reason) {
+            case (AIModel.local?, _): "AI: this Mac"
+            case (let m?, _): "AI: " + (m.contains("opus") ? "Opus" : m.contains("sonnet") ? "Sonnet" : m)
+            case (_, "combiner"): "combiner"
+            case (_, let r?): r.replacingOccurrences(of: "_", with: " ")
+            default: "?"
+            }
+    }
+
+    /// Items for a report, with risk points for the proposed deletes.
+    public static func build(_ rows: [ReportRow], now: Date = Date()) -> [ReviewItem] {
+        var items = rows.map { ReviewItem($0, now: now) }
+        var perSender: [String: Int] = [:]
+        for i in items where i.row.isDelete { perSender[i.address, default: 0] += 1 }
+        let year: TimeInterval = 365 * 86400
+        for i in items.indices where items[i].row.isDelete {
+            let r = items[i]
+            var p: [RiskPoint] = []
+            let expired = r.row.reason == "expired"
+            if expired {
+                p.append(RiskPoint(points: -2, why: "expired one-time code"))
+            } else if sensitive.contains(r.category) {
+                p.append(RiskPoint(points: 2, why: "\(r.category) category"))
+            }
+            if r.age < year {
+                p.append(RiskPoint(points: 2, why: "under a year old"))
+            } else if r.age < 3 * year {
+                p.append(RiskPoint(points: 1, why: "under 3 years old"))
+            } else if r.age >= 5 * year {
+                p.append(RiskPoint(points: -1, why: "over 5 years old"))
+            }
+            if perSender[r.address] == 1, !expired {
+                p.append(RiskPoint(points: 1, why: "only delete from this sender"))
+            }
+            let local = r.address.components(separatedBy: "@")[0]
+            if !automated.matches(local), person.matches(local) {
+                p.append(RiskPoint(points: 1, why: "address looks like a person"))
+            }
+            items[i].points = p
+        }
+        return items
+    }
+}
+
+// MARK: unsubscribe
+
+public struct UnsubscribeSender: Identifiable, Sendable {
+    public var sender: String
+    public var address: String
+    public var count = 0
+    public var links = Unsubscribe()
+    public var id: String { address }
+
+    /// Senders with a usable link, most emails first.
+    public static func list(_ rows: [ReportRow]) -> [UnsubscribeSender] {
+        var out: [String: UnsubscribeSender] = [:]
+        for r in rows {
+            let p = Addresses.parse(r.sender)
+            let key = [p.address, p.name, r.sender].first { !$0.isEmpty }!.stripped.lowercased()
+            var s = out[key] ?? UnsubscribeSender(sender: r.sender, address: key)
+            s.count += 1
+            if let u = r.unsubscribe {
+                // Re-checked: rows are files on disk
+                for l in u.https where Unsubscribe.kind(l) == "https" && !s.links.https.contains(l) && s.links.https.count < 4 {
+                    s.links.https.append(l)
+                }
+                for l in u.mailto where Unsubscribe.kind(l) == "mailto" && !s.links.mailto.contains(l) && s.links.mailto.count < 4 {
+                    s.links.mailto.append(l)
+                }
+            }
+            out[key] = s
+        }
+        return out.values.filter { !$0.links.https.isEmpty || !$0.links.mailto.isEmpty }
+            .sorted { ($1.count, $0.address) < ($0.count, $1.address) }
+    }
+}
+
+// MARK: training data
+
+public enum Loss: String, Codable, Sendable, CaseIterable {
+    case none, annoying, bad
+    var weight: Double { self == .bad ? 10 : self == .annoying ? 3 : 1 }
+}
+
+public struct Sample: Codable, Sendable, Identifiable {
+    public var uid: String
+    public var sampledAt: Date
+    public var email: Email
+    public var id: String { uid }
+    enum CodingKeys: String, CodingKey {
+        case uid, email
+        case sampledAt = "sampled_at"
+    }
+}
+
+public struct EmailLabel: Codable, Sendable, Equatable {
+    public static let categories = [
+        "personal", "work", "receipt", "financial", "shipping", "travel", "security", "medical",
+        "government", "promo", "newsletter", "notification", "github", "survey", "other",
+    ]
+    public var uid: String
+    public var labeler = "human"
+    public var action: Decision
+    public var lifetime: Lifetime = .forever
+    public var category = "other"
+    public var loss: Loss = .none
+    public var labeledAt = Date()
+    public var note = ""
+    enum CodingKeys: String, CodingKey {
+        case uid, labeler, action, lifetime, category, loss, note
+        case labeledAt = "labeled_at"
+    }
+
+    public init(
+        uid: String, action: Decision, lifetime: Lifetime, category: String, loss: Loss, note: String
+    ) {
+        self.uid = uid
+        self.action = action
+        self.lifetime = lifetime
+        self.category = category
+        self.loss = loss
+        self.note = String(note.prefix(500))
+    }
+
+    /// A keep whose useful life was already over when sampled counts as a delete.
+    func effective(_ s: Sample) -> Decision {
+        if action == .keep, let ttl = lifetime.ttl, Expiry.age(s.email, now: s.sampledAt) > ttl { return .delete }
+        return action
+    }
+}
+
+enum Training {
+    static func examples(_ samples: [Sample], _ labels: [String: EmailLabel], _ c: Config, _ rules: RuleSet?)
+        -> [TrainingExample]
+    {
+        samples.compactMap { s in
+            guard let l = labels[s.uid] else { return nil }
+            let action = l.effective(s)
+            return TrainingExample(
+                features: Features.extract(s.email, FeatureContext(config: c, rules: rules, now: s.sampledAt)),
+                label: action, weight: action == .keep ? l.loss.weight : 1)
+        }
+    }
+}

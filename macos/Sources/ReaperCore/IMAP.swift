@@ -1,0 +1,305 @@
+import Foundation
+import Network
+
+public struct MailServer: Sendable {
+    public var host: String
+    public var port: UInt16 = 993
+    public var tls = true
+    public init(host: String, port: UInt16 = 993, tls: Bool = true) {
+        self.host = host
+        self.port = port
+        self.tls = tls
+    }
+}
+
+struct IMAPError: LocalizedError {
+    var message: String
+    var reconnect = true  // worth a fresh connection and one retry
+    var errorDescription: String? { message }
+}
+
+/// Resumes a continuation at most once.
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Error>?
+    init(_ c: CheckedContinuation<Void, Error>) { waiting = c }
+    func finish(_ error: Error?) {
+        let c = lock.withLock {
+            defer { waiting = nil }
+            return waiting
+        }
+        if let error { c?.resume(throwing: error) } else { c?.resume() }
+    }
+}
+
+/// One IMAP connection. Commands run one at a time; callers serialize.
+final class IMAPConnection: @unchecked Sendable {
+    /// An untagged response: its text, with literals taken out into `literals`.
+    struct Response {
+        var text = ""
+        var literals: [Data] = []
+    }
+
+    private let connection: NWConnection
+    private var buffer = Data()
+    private var tag = 0
+    private(set) var capabilities: Set<String> = []
+    static let timeout: TimeInterval = 120
+
+    init(_ server: MailServer) {
+        connection = NWConnection(
+            host: .init(server.host), port: .init(rawValue: server.port)!, using: server.tls ? .tls : .tcp)
+    }
+
+    func close() { connection.cancel() }
+
+    func open(user: String, token: String) async throws {
+        try await deadline { [self] in
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                let once = Once(c)
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready: once.finish(nil)
+                    case .failed(let e), .waiting(let e):
+                        once.finish(IMAPError(message: "Can't reach the mail server: \(e.localizedDescription)"))
+                    case .cancelled: once.finish(IMAPError(message: "The mail server didn't answer in time"))
+                    default: break
+                    }
+                }
+                connection.start(queue: .global())
+            }
+            let greeting = try await response()
+            guard greeting.text.hasPrefix("* OK") else {
+                throw IMAPError(message: "The mail server refused the connection: \(greeting.text)")
+            }
+        }
+        let auth = Data("user=\(user)\u{1}auth=Bearer \(token)\u{1}\u{1}".utf8).base64EncodedString()
+        do {
+            _ = try await command("AUTHENTICATE XOAUTH2 \(auth)")
+        } catch let e as IMAPError where !e.reconnect {
+            throw IMAPError(message: "The mail server rejected the sign-in. Sign in again in Settings.", reconnect: false)
+        }
+        for r in try await command("CAPABILITY") where r.text.uppercased().hasPrefix("* CAPABILITY") {
+            capabilities.formUnion(r.text.uppercased().words)
+        }
+    }
+
+    /// Sends a command and returns its untagged responses; throws unless OK.
+    @discardableResult
+    func command(_ line: String) async throws -> [Response] {
+        tag += 1
+        let id = "R\(tag)"
+        return try await deadline { [self] in
+            try await send("\(id) \(line)\r\n")
+            var out: [Response] = []
+            while true {
+                let r = try await response()
+                if r.text.hasPrefix("+") {
+                    try await send("\r\n")  // a failed AUTHENTICATE wants an empty reply
+                } else if r.text.hasPrefix(id + " ") {
+                    let status = r.text.dropFirst(id.count + 1)
+                    guard status.uppercased().hasPrefix("OK") else {
+                        let verb = line.words.prefix(2).joined(separator: " ")
+                        throw IMAPError(message: "The mail server said no to \(verb): \(status)", reconnect: false)
+                    }
+                    return out
+                } else {
+                    if r.text.uppercased().hasPrefix("* BYE"), !line.hasPrefix("LOGOUT") {
+                        throw IMAPError(message: "The mail server closed the connection")
+                    }
+                    out.append(r)
+                }
+            }
+        }
+    }
+
+    /// Cancels the connection, failing any pending read, when `body` takes too long.
+    private func deadline<T>(_ body: () async throws -> T) async throws -> T {
+        let timer = DispatchWorkItem { [connection] in connection.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.timeout, execute: timer)
+        defer { timer.cancel() }
+        return try await body()
+    }
+
+    private func send(_ s: String) async throws {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            connection.send(
+                content: Data(s.utf8),
+                completion: .contentProcessed { e in
+                    if let e { c.resume(throwing: IMAPError(message: e.localizedDescription)) } else { c.resume() }
+                })
+        }
+    }
+
+    private func more() async throws {
+        let chunk: Data = try await withCheckedThrowingContinuation { c in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { data, _, _, error in
+                if let data, !data.isEmpty {
+                    c.resume(returning: data)
+                } else {
+                    c.resume(throwing: IMAPError(message: error?.localizedDescription ?? "The mail server closed the connection"))
+                }
+            }
+        }
+        buffer.append(chunk)
+    }
+
+    private func line() async throws -> String {
+        var searched = 0
+        while true {
+            if let nl = buffer[(buffer.startIndex + searched)...].firstIndex(of: 0x0A) {
+                var l = buffer[buffer.startIndex..<nl]
+                if l.last == 0x0D { l.removeLast() }
+                let s = String(decoding: l, as: UTF8.self)
+                buffer = Data(buffer[(nl + 1)...])
+                return s
+            }
+            searched = buffer.count
+            try await more()
+        }
+    }
+
+    private static let literal = Rx(#"\{(\d+)\+?\}$"#)
+
+    private func response() async throws -> Response {
+        var r = Response()
+        while true {
+            let l = try await line()
+            r.text += l
+            guard let n = Self.literal.groups(l).flatMap({ Int($0[1]) }) else { return r }
+            while buffer.count < n { try await more() }
+            r.literals.append(Data(buffer.prefix(n)))
+            buffer = Data(buffer.dropFirst(n))
+        }
+    }
+}
+
+/// The mailbox operations the app needs, over one shared connection that is
+/// reopened (once) when it drops.
+public actor Mailbox {
+    public typealias Token = @Sendable (_ email: String) async throws -> String
+
+    private let server: MailServer
+    private let user: String
+    private let token: Token
+    private var connection: IMAPConnection?
+    private var opened: String?  // the EXAMINE or SELECT in effect
+    private var tail: Task<Void, Never>?
+    static let fetchBatch = 25
+    static let deleteBatch = 50
+
+    public init(server: MailServer, user: String, token: @escaping Token) {
+        self.server = server
+        self.user = user
+        self.token = token
+    }
+
+    public func close() {
+        connection?.close()
+        connection = nil
+        opened = nil
+    }
+
+    /// Runs `body` after every earlier operation, reconnecting once if needed.
+    private func exclusive<T: Sendable>(
+        _ open: String, _ body: @escaping @Sendable (IMAPConnection) async throws -> T
+    ) async throws -> T {
+        let before = tail
+        let work = Task<T, Error> {
+            await before?.value
+            try Task.checkCancellation()
+            do {
+                return try await body(try await self.ready(open))
+            } catch let e as IMAPError where e.reconnect {
+                self.close()
+                return try await body(try await self.ready(open))
+            }
+        }
+        tail = Task { _ = try? await work.value }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
+
+    private func ready(_ open: String) async throws -> IMAPConnection {
+        let c: IMAPConnection
+        if let connection {
+            c = connection
+        } else {
+            c = IMAPConnection(server)
+            do { try await c.open(user: user, token: try await token(user)) } catch {
+                c.close()
+                throw error
+            }
+            connection = c
+            opened = nil
+        }
+        if opened != open {
+            opened = nil
+            try await c.command("\(open) INBOX")
+            opened = open
+        }
+        return c
+    }
+
+    private static let validity = Rx(#"UIDVALIDITY (\d+)"#)
+    private static let uid = Rx(#"\bUID (\d+)"#)
+
+    /// The INBOX's UIDVALIDITY and every UID in it, ascending. Read-only.
+    public func inbox() async throws -> (validity: String?, uids: [Int]) {
+        try await exclusive("EXAMINE") { c in
+            // Re-open for a current UIDVALIDITY and message list
+            let open = try await c.command("EXAMINE INBOX")
+            let validity = open.lazy.compactMap { Self.validity.groups($0.text)?[1] }.first
+            let uids = try await c.command("UID SEARCH ALL")
+                .filter { $0.text.uppercased().hasPrefix("* SEARCH") }
+                .flatMap { $0.text.words.compactMap(Int.init) }
+            return (validity, uids.sorted())
+        }
+    }
+
+    /// Whole messages by UID, without marking them read. Missing UIDs are left out.
+    func fetch(_ uids: [String]) async throws -> [String: Data] {
+        if uids.isEmpty { return [:] }
+        return try await exclusive("EXAMINE") { c in
+            func get(_ set: String) async throws -> [String: Data] {
+                var out: [String: Data] = [:]
+                for r in try await c.command("UID FETCH \(set) (UID BODY.PEEK[])") {
+                    if let uid = Self.uid.groups(r.text)?[1], let raw = r.literals.first { out[uid] = raw }
+                }
+                return out
+            }
+            do { return try await get(uids.joined(separator: ",")) } catch let e as IMAPError where !e.reconnect {
+                var out: [String: Data] = [:]
+                for u in uids {
+                    do { out.merge(try await get(u)) { a, _ in a } } catch let e as IMAPError where !e.reconnect {}
+                }
+                return out
+            }
+        }
+    }
+
+    private static let listed = Rx(#"^\* LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.+)$"#, ignoreCase: true)
+
+    /// Moves messages to the Trash folder. Nothing is removed from the INBOX
+    /// unless the copy to Trash succeeded.
+    func moveToTrash(_ uids: [String]) async throws {
+        if uids.isEmpty { return }
+        guard uids.allSatisfy({ Int($0) != nil }) else { throw ReaperError("not a message number") }
+        let set = uids.joined(separator: ",")
+        try await exclusive("SELECT") { c in
+            guard c.capabilities.contains("UIDPLUS") else {
+                throw IMAPError(message: "This mail server can't delete chosen messages only; nothing was deleted", reconnect: false)
+            }
+            var trash: String?
+            for r in try await c.command("LIST \"\" \"*\"") {
+                guard let g = Self.listed.groups(r.text), g[1].lowercased().contains("\\trash") else { continue }
+                trash = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
+            }
+            guard let trash else {
+                throw IMAPError(message: "No Trash folder found; nothing was deleted", reconnect: false)
+            }
+            try await c.command("UID COPY \(set) \(trash)")
+            try await c.command("UID STORE \(set) +FLAGS (\\Deleted)")
+            try await c.command("UID EXPUNGE \(set)")
+        }
+    }
+}

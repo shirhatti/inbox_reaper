@@ -20,6 +20,8 @@ leaving junk behind is harmless. So:
 > from INBOX. On Outlook and other providers they are flagged `\Deleted` and
 > expunged, so treat a delete as permanent.
 
+There is also a native Mac app: see [macos/README.md](macos/README.md).
+
 ## Quick start
 
 Requires macOS on Apple Silicon and Python 3.13 ([uv](https://docs.astral.sh/uv/)).

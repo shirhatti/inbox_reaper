@@ -1,0 +1,108 @@
+import Foundation
+import Network
+
+@testable import ReaperCore
+
+/// A small in-memory IMAP server on 127.0.0.1.
+final class FakeIMAP: @unchecked Sendable {
+    let lock = NSLock()
+    var inbox: [Int: String] = [:]
+    var trash: [Int] = []
+    var validity = 7
+    var commands: [String] = []
+    var refuseCopy = false
+    var uidplus = true
+    var dropNext = false  // close the connection on the next FETCH
+    private var flagged: Set<Int> = []
+    private var listener: NWListener!
+    private(set) var port: UInt16 = 0
+
+    init(_ inbox: [Int: String]) async throws {
+        self.inbox = inbox
+        let p = NWParameters.tcp
+        p.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: p)
+        listener.newConnectionHandler = { [weak self] c in
+            c.start(queue: .global())
+            self?.send(c, "* OK ready\r\n")
+            self?.read(c, Data())
+        }
+        port = await withCheckedContinuation { k in
+            listener.stateUpdateHandler = { [listener] s in
+                if case .ready = s {
+                    listener!.stateUpdateHandler = nil
+                    k.resume(returning: listener!.port!.rawValue)
+                }
+            }
+            listener.start(queue: .global())
+        }
+    }
+
+    var mailbox: Mailbox {
+        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false), user: "me@example.com") { _ in "token" }
+    }
+
+    func seen(_ prefix: String) -> [String] { lock.withLock { commands.filter { $0.contains(prefix) } } }
+
+    private func send(_ c: NWConnection, _ s: String) {
+        c.send(content: Data(s.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func read(_ c: NWConnection, _ have: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] d, _, _, _ in
+            guard let self, let d else { return }
+            var buf = have + d
+            while let r = buf.range(of: Data("\r\n".utf8)) {
+                let line = String(decoding: buf[buf.startIndex..<r.lowerBound], as: UTF8.self)
+                buf = Data(buf[r.upperBound...])
+                guard let reply = self.lock.withLock({ self.handle(line) }) else {
+                    c.cancel()
+                    return
+                }
+                self.send(c, reply)
+            }
+            self.read(c, buf)
+        }
+    }
+
+    private func handle(_ line: String) -> String? {
+        let w = line.components(separatedBy: " ")
+        let (tag, rest) = (w[0], w.dropFirst().joined(separator: " "))
+        commands.append(rest)
+        let ok = "\(tag) OK done\r\n"
+        func uids(_ s: String) -> [Int] { s.components(separatedBy: ",").compactMap(Int.init) }
+        if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1\(uidplus ? " UIDPLUS" : "")\r\n" + ok }
+        if rest.hasPrefix("EXAMINE") || rest.hasPrefix("SELECT") {
+            return "* OK [UIDVALIDITY \(validity)] ok\r\n" + ok
+        }
+        if rest.hasPrefix("UID SEARCH") {
+            return "* SEARCH \(inbox.keys.sorted().map(String.init).joined(separator: " "))\r\n" + ok
+        }
+        if rest.hasPrefix("LIST") {
+            return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Trash\"\r\n" + ok
+        }
+        if rest.hasPrefix("UID FETCH") {
+            if dropNext {
+                dropNext = false
+                return nil
+            }
+            return uids(w[3]).compactMap { u in
+                inbox[u].map { "* 1 FETCH (BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
+            }.joined() + ok
+        }
+        if rest.hasPrefix("UID COPY") {
+            if refuseCopy { return "\(tag) NO quota\r\n" }
+            trash += uids(w[3])
+            return ok
+        }
+        if rest.hasPrefix("UID STORE") {
+            flagged.formUnion(uids(w[3]))
+            return ok
+        }
+        if rest.hasPrefix("UID EXPUNGE") {
+            for u in uids(w[3]) where flagged.contains(u) { inbox[u] = nil }
+            return ok
+        }
+        return ok
+    }
+}
