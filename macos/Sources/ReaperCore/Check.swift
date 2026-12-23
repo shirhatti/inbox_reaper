@@ -67,7 +67,7 @@ public enum Check {
                 ?? combiner.decide(f).0.map { "\($0.rawValue):combiner" }
             if d != c.decision { differ("decision", e.uid, d ?? "AI", c.decision ?? "AI") }
             let key = VerdictCache.key(
-                model: "claude-sonnet-5-5", effort: "low",
+                model: AIModel.claude, effort: "low",
                 messages: Prompts.messages(e, signals: c.signals, owner: config.email, now: c.now))
             if key != c.key { differ("prompt", e.uid, key, c.key) }
         }

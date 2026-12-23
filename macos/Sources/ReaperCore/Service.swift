@@ -247,17 +247,16 @@ public final class ReviewService {
         let rules = try RuleSet.load(files.rules)
         let combiner = try Combiner.load(files.combiner)
         var claude: ClaudeClient?
-        if config.plan.usesClaude {
+        if config.plan == .claude {
             guard let key = try claudeKey(), !key.isEmpty else {
                 throw ReaperError("Add your Claude API key in Settings, or choose another AI there.")
             }
             claude = ClaudeClient(key: key)
         }
         if cache == nil { cache = VerdictCache(files.aiCache) }
-        let cascade =
-            config.plan == .off ? nil : Cascade(config: config, cache: cache, claude: claude, local: local)
+        let ai = AIDecider(config: config, cache: cache, claude: claude, local: local)
         let p = try Pipeline(
-            config: config, rules: rules, combiner: combiner, cascade: cascade, aiLabels: files.aiLabels)
+            config: config, rules: rules, combiner: combiner, ai: ai, aiLabels: files.aiLabels)
         return (p, claude)
     }
 

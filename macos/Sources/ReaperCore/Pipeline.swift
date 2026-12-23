@@ -33,18 +33,18 @@ struct Pipeline: Sendable {
     let config: Config
     let rules: RuleSet?
     let combiner: Combiner?
-    let cascade: Cascade?
+    let ai: AIDecider?
     let aiLabels: URL?
     private let labelLock = NSLock()
 
-    init(config: Config, rules: RuleSet?, combiner: Combiner?, cascade: Cascade?, aiLabels: URL?) throws {
+    init(config: Config, rules: RuleSet?, combiner: Combiner?, ai: AIDecider?, aiLabels: URL?) throws {
         if combiner?.needsHistory == true {
             throw ReaperError("This combiner was trained with mailbox history. Train it again in the Train tab.")
         }
         self.config = config
         self.rules = rules
         self.combiner = combiner
-        self.cascade = cascade
+        self.ai = ai
         self.aiLabels = aiLabels
     }
 
@@ -63,8 +63,8 @@ struct Pipeline: Sendable {
             }
             signals = Features.describe(features)
         }
-        guard let cascade else { return EmailDecision(decision: .keep, reason: .undecided) }
-        let d = try await cascade.decide(e, signals: signals)
+        guard let ai else { return EmailDecision(decision: .keep, reason: .undecided) }
+        let d = try await ai.decide(e, signals: signals)
         if combiner != nil, let aiLabels, d.reason == .aiClassified, d.confidence > 0 {
             let row = AILabel(
                 uid: e.uid, label: d.decision, confidence: d.confidence, model: d.aiModel,

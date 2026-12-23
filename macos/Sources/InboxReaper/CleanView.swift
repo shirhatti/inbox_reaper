@@ -189,8 +189,10 @@ struct StartView: View {
                 if let left = service.unscanned { Text("\(left.formatted()) emails left to look at. \(deleted.formatted()) deleted so far.") }
                 if service.unscanned != 0 {
                     Text("Scanning suggests which emails to delete, oldest first. Nothing leaves your INBOX until you confirm it.")
-                    if service.config.plan.usesClaude {
-                        Text("Claude reads the ones nothing else can decide. A page of 2,000 emails has cost about $9 to $13.")
+                    switch service.config.plan {
+                    case .local: Text("A model on this Mac reads the ones nothing else can decide, about one a second.")
+                    case .claude: Text("Claude Sonnet reads the ones nothing else can decide. Expect roughly $5 to $8 for 2,000 emails.")
+                    case .off: EmptyView()
                     }
                 }
             }

@@ -246,7 +246,7 @@ struct AISettings: View {
                     Picker("Who decides", selection: $service.config.plan) {
                         ForEach(AIPlan.allCases) { Text($0.title).tag($0) }
                     }
-                    if service.config.plan.usesLocal {
+                    if service.config.plan == .local {
                         LabeledContent("Model on this Mac", value: LocalModel.choices[0].name)
                     }
                     TextField("Emails per page", value: $service.config.batchSize, format: .number)
@@ -254,7 +254,7 @@ struct AISettings: View {
                 } header: {
                     Text(service.email)
                 } footer: {
-                    Text("The AI reads only emails that the rules and your trained combiner can't decide. On this Mac, nothing leaves the computer; a model is downloaded the first time you use it. With Claude, the subject, sender and start of those emails go to Anthropic. A page of 2,000 has cost about $9 to $13.")
+                    Text("The AI reads only emails that the rules and your trained combiner can't decide. On this Mac, nothing leaves the computer; a model is downloaded the first time you use it. With Claude, the subject, sender and start of those emails go to Anthropic. Expect roughly $5 to $8 for 2,000 emails.")
                         .foregroundStyle(.secondary)
                 }
             }

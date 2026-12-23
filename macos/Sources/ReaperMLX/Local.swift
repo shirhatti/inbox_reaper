@@ -80,7 +80,8 @@ public actor LocalModel: LocalClassifier {
         }
         do { return try await current!.task.value } catch {
             if current?.id == id { current = nil }
-            throw error
+            if error is CancellationError { throw error }
+            throw FatalAIError(message: "The model on this Mac didn't load: \(error.localizedDescription)")
         }
     }
 

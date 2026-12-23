@@ -144,7 +144,9 @@ private let mail: [Int: String] = [
 
     struct Fixed: LocalClassifier {
         var verdict: Verdict?
+        var loads = true
         func classify(_ m: [ReaperCore.ChatMessage], model: String) async throws -> Verdict {
+            if !loads { throw FatalAIError(message: "didn't load") }
             guard let verdict else { throw ReaperError("broken") }
             return verdict
         }
@@ -161,6 +163,26 @@ private let mail: [Int: String] = [
             await s.wait()
             #expect(s.current?.proposed == expected)
         }
+    }
+
+    @Test func onDeviceIsTheDefaultAndStopsIfItCannotLoad() async throws {
+        let plan = Config(email: "").plan
+        #expect(plan == .local)
+        let server = try await FakeIMAP(mail)
+        let s = try service(server, plan: plan, local: Fixed(loads: false))
+        try s.scanNextPage(6)
+        await s.wait()
+        #expect(s.job?.failed == true && s.current == nil && server.inbox.count == 6)
+    }
+
+    @Test func combinerLearnsOnlyFromClaude() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        for (uid, model) in [("1", AIModel.claude), ("1", AIModel.local), ("2", AIModel.local)] {
+            try JSON.append(
+                AILabel(uid: uid, label: .delete, confidence: 0.95, model: model, question: AILabel.question, features: [:]),
+                to: url)
+        }
+        #expect(AILabel.examples(url, excluding: []).count == 1)
     }
 
     @Test func missingClaudeKeyStopsBeforeAnything() async throws {

@@ -38,10 +38,11 @@ public protocol LocalClassifier: Sendable {
     func unload() async
 }
 
-/// An error no later email can get past (a bad key, no credit): stop the run.
-struct FatalAIError: LocalizedError {
+/// An error no later email can get past (a bad key, no credit, a model that won't load): stop the run.
+public struct FatalAIError: LocalizedError {
     let message: String
-    var errorDescription: String? { message }
+    public init(message: String) { self.message = message }
+    public var errorDescription: String? { message }
 }
 
 // MARK: prompts
@@ -235,8 +236,8 @@ public actor ClaudeClient {
 
         let data = try await send(request)
         let reply = try JSONDecoder().decode(Reply.self, from: data)
-        let (input, output) = model.contains("opus") ? (4.0, 20.0) : (2.0, 10.0)
-        spent += (Double(reply.usage.input_tokens) * input + Double(reply.usage.output_tokens) * output) / 1e6
+        // Sonnet: $2 in, $10 out per million tokens
+        spent += (Double(reply.usage.input_tokens) * 2 + Double(reply.usage.output_tokens) * 10) / 1e6
         guard reply.stop_reason == "end_turn",
             let text = reply.content.last(where: { $0.type == "text" })?.text
         else { return nil }
@@ -274,39 +275,36 @@ public actor ClaudeClient {
     }
 }
 
-// MARK: cascade
+// MARK: decider
 
-/// Asks the plan's models in turn until one is sure. Any failure keeps the email.
-final class Cascade: Sendable {
+/// Asks the plan's model about one email. Any failure keeps the email.
+final class AIDecider: Sendable {
     let config: Config
+    let model: String
     let cache: VerdictCache?
     let claude: ClaudeClient?
     let local: LocalClassifier?
 
-    init(config: Config, cache: VerdictCache?, claude: ClaudeClient?, local: LocalClassifier?) {
+    /// nil when the AI is off.
+    init?(config: Config, cache: VerdictCache?, claude: ClaudeClient?, local: LocalClassifier?) {
+        guard let model = config.plan.model else { return nil }
         self.config = config
+        self.model = model
         self.cache = cache
         self.claude = claude
         self.local = local
     }
 
     func decide(_ e: Email, signals: String) async throws -> EmailDecision {
-        let models = config.plan.models
-        for (step, model) in models.enumerated() {
-            let last = step == models.count - 1
-            var verdict: Verdict?
-            do {
-                verdict = try await ask(model, e, signals)
-            } catch let error where error is FatalAIError || error is CancellationError {
-                throw error
-            } catch {
-                try Task.checkCancellation()
-            }
-            if last || (verdict?.confidence ?? 0) >= config.escalateBelow {
-                return Self.decision(verdict, config, model)
-            }
+        var verdict: Verdict?
+        do {
+            verdict = try await ask(e, signals)
+        } catch let error where error is FatalAIError || error is CancellationError {
+            throw error
+        } catch {
+            try Task.checkCancellation()
         }
-        return EmailDecision(decision: .keep, reason: .undecided)
+        return Self.decision(verdict, config, model)
     }
 
     static func decision(_ v: Verdict?, _ c: Config, _ model: String) -> EmailDecision {
@@ -316,7 +314,7 @@ final class Cascade: Sendable {
             aiModel: model)
     }
 
-    private func ask(_ model: String, _ e: Email, _ signals: String) async throws -> Verdict? {
+    private func ask(_ e: Email, _ signals: String) async throws -> Verdict? {
         let isLocal = model == AIModel.local
         let messages = Prompts.messages(e, signals: signals, owner: config.email, local: isLocal)
         let key = VerdictCache.key(
@@ -349,9 +347,11 @@ struct AILabel: Codable {
 
     static let question = "keep_or_delete"
 
+    /// Claude's answers only: the on-device model's confidence is scaled to fit
+    /// its own delete bar, so 90% doesn't mean the same thing.
     static func examples(_ url: URL, excluding: Set<String>) -> [TrainingExample] {
         var latest: [String: AILabel] = [:]
-        for row in JSON.lines(AILabel.self, at: url) { latest[row.uid] = row }
+        for row in JSON.lines(AILabel.self, at: url) where row.model != AIModel.local { latest[row.uid] = row }
         return latest.values
             .filter { $0.question == question && $0.confidence >= 0.9 && !excluding.contains($0.uid) }
             .sorted { $0.uid < $1.uid }
