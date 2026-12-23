@@ -77,37 +77,71 @@ public enum Check {
 
 extension Check {
     /// Scores a local model against the account's hand labels, asking about
-    /// every labelled email whatever the rules would have decided.
-    public static func labels(account: String, model id: String, _ model: any LocalClassifier, scores: URL? = nil)
-        async throws
-    {
+    /// every labelled email whatever the rules would have decided, alone and
+    /// together with `Similarity`.
+    ///
+    /// `scores` keeps the model's answers, so a later run asks only about new
+    /// labels. With `since`, only emails labelled from then on are tested, and
+    /// similarity knows only the labels from before.
+    public static func labels(
+        account: String, model id: String, _ model: any LocalClassifier, scores: URL? = nil, since: Date? = nil
+    ) async throws {
         let folder = URL(filePath: account)
         let files = AccountFiles(home: folder.deletingLastPathComponent(), email: folder.lastPathComponent)
         let config = Config(email: folder.lastPathComponent)
         var labels: [String: EmailLabel] = [:]
         for l in JSON.lines(EmailLabel.self, at: files.labels) { labels[l.uid] = l }
-        var scored: [(p: Double, wanted: Decision, email: Email)] = []
+        let samples = JSON.lines(Sample.self, at: files.samples).filter { labels[$0.uid] != nil }
+        func isNew(_ s: Sample) -> Bool { since.map { labels[s.uid]!.labeledAt >= $0 } ?? true }
+
+        var answers: [String: Double] = [:]
+        if let scores, let d = try? Data(contentsOf: scores) { answers = try JSON.decoder.decode([String: Double].self, from: d) }
         let started = Date()
-        for s in JSON.lines(Sample.self, at: files.samples) {
-            guard let l = labels[s.uid] else { continue }
+        var asked = 0
+        for s in samples where isNew(s) && answers[s.uid] == nil {
             let signals = Features.describe(
                 Features.extract(s.email, FeatureContext(config: config, now: s.sampledAt)))
             let v = try await model.classify(
                 Prompts.messages(s.email, signals: signals, owner: config.email, local: true, now: s.sampledAt), model: id)
-            scored.append((v.delete == true ? v.confidence : 1 - v.confidence, l.effective(s), s.email))
+            answers[s.uid] = v.delete == true ? v.confidence : 1 - v.confidence
+            asked += 1
         }
-        if let scores {
-            try JSON.encoder().encode(Dictionary(uniqueKeysWithValues: scored.map { ($0.email.uid, $0.p) })).write(to: scores)
+        if asked > 0 {
+            print("\(id): \(String(format: "%.2f", Date().timeIntervalSince(started) / Double(asked))) s per email")
+            if let scores { try JSON.encoder().encode(answers).write(to: scores) }
         }
+
+        let similarity = Similarity(since == nil ? samples : samples.filter { !isNew($0) }, labels)
+        let tested = samples.filter(isNew)
+        for (name, group) in [("all", tested), ("picked at random", tested.filter { $0.pickedBy != .cluster })] {
+            if name != "all", group.count == tested.count { continue }
+            func scored(_ p: (Sample) -> Double) -> [Scored] {
+                group.map { Scored(p: p($0), wanted: labels[$0.uid]!.effective($0), email: $0.email) }
+            }
+            print("\n\(group.count) labelled emails (\(name))")
+            report("model alone", scored { answers[$0.uid]! }, config)
+            if let similarity {
+                report("similarity alone", scored { similarity.deleteShare($0.email) }, config)
+                report("both", scored { similarity.adjust(answers[$0.uid]!, for: $0.email) }, config)
+            }
+        }
+    }
+
+    private struct Scored {
+        var p: Double
+        var wanted: Decision
+        var email: Email
+    }
+
+    private static func report(_ name: String, _ scored: [Scored], _ config: Config) {
         let deletes = scored.filter { $0.wanted == .delete }
         let keeps = scored.filter { $0.wanted == .keep }
-        guard !deletes.isEmpty, !keeps.isEmpty else { throw ReaperError("needs both keep and delete labels") }
-        let seconds = Date().timeIntervalSince(started) / Double(scored.count)
+        guard !deletes.isEmpty, !keeps.isEmpty else { return print("\(name): needs both keep and delete labels") }
         // Chance that a random delete scores above a random keep; 0.5 is guessing
         let ranked = deletes.reduce(0.0) { n, d in
             n + keeps.reduce(0.0) { $0 + (d.p > $1.p ? 1 : d.p == $1.p ? 0.5 : 0) }
         }
-        print("\(id): \(String(format: "%.2f", seconds)) s per email, ranking \(String(format: "%.2f", ranked / Double(deletes.count * keeps.count)))")
+        print("\(name): ranking \(String(format: "%.3f", ranked / Double(deletes.count * keeps.count)))")
         func count(_ t: Double) -> String {
             "caught \(deletes.filter { $0.p >= t }.count) of \(deletes.count), wrong \(keeps.filter { $0.p >= t }.count) of \(keeps.count)"
         }
@@ -118,9 +152,9 @@ extension Check {
             let bar = bars[wrong].nextUp
             print("  \(wrong) mistakes allowed (above \(String(format: "%.2f", bar))): \(count(bar))")
         }
-        print("keeps it most wants to delete:")
-        for k in keeps.sorted(by: { $0.p > $1.p }).prefix(10) {
-            print("  \(String(format: "%.2f", k.p))  \(k.email.sender.prefix(40))  \(k.email.subject.prefix(60))")
+        print("  keeps it most wants to delete:")
+        for k in keeps.sorted(by: { $0.p > $1.p }).prefix(6) {
+            print("    \(String(format: "%.2f", k.p))  \(k.email.sender.prefix(40))  \(k.email.subject.prefix(60))")
         }
     }
 }

@@ -17,6 +17,15 @@ Building needs Xcode with the Metal toolchain
 - `Sources/reaper-check` and `scripts/parity.py`: compare decisions with Python's.
   Their files hold email text, so delete them afterwards.
 
+`Similarity.swift` compares emails by their words. The Train tab uses it to pick
+varied emails to label (a quarter stay random, to measure accuracy on). It can also
+adjust the on-device model's answers, which is off (`similarity` in `mac-app.json`)
+until it's shown to help on new labels:
+
+```bash
+reaper-check labels ~/.inbox-reaper/<email> mlx-community/Qwen3.5-4B-MLX-4bit scores.json 2026-12-22T00:00:00Z
+```
+
 What the interface calls a page is a "batch" on disk, the name the Python tool uses.
 
 Test with a copy of the data by setting `INBOX_REAPER_HOME`. Run the tests with:

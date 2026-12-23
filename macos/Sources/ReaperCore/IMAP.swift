@@ -256,13 +256,15 @@ public actor Mailbox {
         }
     }
 
-    /// Whole messages by UID, without marking them read. Missing UIDs are left out.
-    func fetch(_ uids: [String]) async throws -> [String: Data] {
+    /// Whole messages by UID, or just their From and Subject, without marking
+    /// them read. Missing UIDs are left out.
+    func fetch(_ uids: [String], headersOnly: Bool = false) async throws -> [String: Data] {
         if uids.isEmpty { return [:] }
+        let part = headersOnly ? "HEADER.FIELDS (FROM SUBJECT)" : ""
         return try await exclusive("EXAMINE") { c in
             func get(_ set: String) async throws -> [String: Data] {
                 var out: [String: Data] = [:]
-                for r in try await c.command("UID FETCH \(set) (UID BODY.PEEK[])") {
+                for r in try await c.command("UID FETCH \(set) (UID BODY.PEEK[\(part)])") {
                     if let uid = Self.uid.groups(r.text)?[1], let raw = r.literals.first { out[uid] = raw }
                 }
                 return out

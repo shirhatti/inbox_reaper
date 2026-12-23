@@ -81,7 +81,7 @@ struct TrainView: View {
                     service.samples.isEmpty ? "No sample yet" : "All labelled", systemImage: "graduationcap",
                     description: Text(
                         service.samples.isEmpty
-                            ? "Sample some emails, then label each one Keep or Delete. The combiner learns from your labels. Sampling doesn't mark anything as read."
+                            ? "Sample some emails, then label each one Keep or Delete. Most are picked to differ from each other, and a quarter at random. The combiner learns from your labels. Sampling doesn't mark anything as read."
                             : "Sample more emails, or train the combiner."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

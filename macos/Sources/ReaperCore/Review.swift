@@ -193,10 +193,15 @@ public struct Sample: Codable, Sendable, Identifiable {
     public var uid: String
     public var sampledAt: Date
     public var email: Email
+    /// How it was chosen; nil is random too. Only random picks look like the
+    /// whole mailbox, so only they measure accuracy.
+    public var pickedBy: Pick?
     public var id: String { uid }
+    public enum Pick: String, Codable, Sendable { case random, cluster }
     enum CodingKeys: String, CodingKey {
         case uid, email
         case sampledAt = "sampled_at"
+        case pickedBy = "picked_by"
     }
 }
 

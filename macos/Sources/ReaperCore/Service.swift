@@ -254,7 +254,9 @@ public final class ReviewService {
             claude = ClaudeClient(key: key)
         }
         if cache == nil { cache = VerdictCache(files.aiCache) }
-        let ai = AIDecider(config: config, cache: cache, claude: claude, local: local)
+        let ai = AIDecider(
+            config: config, cache: cache, claude: claude, local: local,
+            similarity: config.similarity == true ? Similarity(samples, labels) : nil)
         let p = try Pipeline(
             config: config, rules: rules, combiner: combiner, ai: ai, aiLabels: files.aiLabels)
         return (p, claude)
@@ -484,21 +486,48 @@ public final class ReviewService {
         return min(keeps, labelled.count - keeps) >= Self.minEach
     }
 
+    /// Adds emails to label: a quarter at random, to measure accuracy on, and
+    /// the rest picked to differ from each other.
     public func sample(_ count: Int) throws {
         try check()
         guard (1...1000).contains(count) else { throw ReaperError("Sample between 1 and 1,000 emails") }
-        start(Job(kind: .sample, message: "Reading \(count) random emails")) { [self] in
+        start(Job(kind: .sample, message: "Choosing \(count) emails to label")) { [self] in
             let mailbox = try connect()
             defer { Task { await mailbox.close() } }
             let have = Set(samples.map(\.uid))
             var rng = SeededRandom(seed: UInt64(have.count + 1))
             let pool = try await mailbox.inbox().uids.map(String.init).filter { !have.contains($0) }
-            let picked = pool.shuffled(using: &rng).prefix(count).sorted { Int($0)! < Int($1)! }
+            let shuffled = pool.shuffled(using: &rng)
+            let random = Array(shuffled.prefix((count + 3) / 4))
+            // Sender and subject of enough others to choose from
+            let others = Array(shuffled.dropFirst(random.count).prefix(max(1000, 4 * count)))
+            var heads: [(uid: String, text: String)] = []
+            for i in stride(from: 0, to: others.count, by: 250) {
+                let raw = try await mailbox.fetch(Array(others[i..<min(i + 250, others.count)]), headersOnly: true)
+                heads += raw.map { uid, d in
+                    let e = Email(uid: uid, raw: d)
+                    return (uid, "\(e.sender): \(e.subject)")
+                }
+            }
+            heads.sort { Int($0.uid)! < Int($1.uid)! }
+            let wanted = count - random.count
+            var varied = await Task.detached { [heads, rng] in
+                var rng = rng
+                return ClusterPicker.pick(wanted, from: heads.map(\.text), using: &rng).map { heads[$0].uid }
+            }.value
+            let clusters = Set(varied)
+            // Groups can share an email: make up the number at random
+            varied += others.filter { !clusters.contains($0) }.prefix(wanted - varied.count)
+            let picked = (random + varied).sorted { Int($0)! < Int($1)! }
             var progress = RunProgress(total: picked.count)
             for i in stride(from: 0, to: picked.count, by: Mailbox.fetchBatch) {
                 let raw = try await mailbox.fetch(Array(picked[i..<min(i + Mailbox.fetchBatch, picked.count)]))
                 let new = await Task.detached {
-                    raw.map { Sample(uid: $0, sampledAt: Date(), email: Email(uid: $0, raw: $1)) }
+                    raw.map {
+                        Sample(
+                            uid: $0, sampledAt: Date(), email: Email(uid: $0, raw: $1),
+                            pickedBy: clusters.contains($0) ? .cluster : .random)
+                    }
                         .sorted { Int($0.uid)! < Int($1.uid)! }
                 }.value
                 for s in new { try JSON.append(s, to: files.samples) }

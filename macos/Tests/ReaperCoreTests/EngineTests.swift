@@ -185,6 +185,29 @@ private let mail: [Int: String] = [
         #expect(AILabel.examples(url, excluding: []).count == 1)
     }
 
+    @Test func samplesVariedAndRandomEmailsReadOnly() async throws {
+        // 60 near-identical sales and four one-offs
+        var inbox: [Int: String] = [:]
+        for i in 1...60 { inbox[i] = message("Big sale ends tonight \(i)") }
+        let odd = ["Flight itinerary flight itinerary", "Dentist reminder dentist reminder", "Rent receipt rent receipt", "Book club book club"]
+        for (i, subject) in odd.enumerated() { inbox[61 + i] = message(subject, from: "a\(i)@b\(i).example") }
+        let server = try await FakeIMAP(inbox)
+        let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let s = try service(server, home: home)
+        try s.sample(12)
+        await s.wait()
+        #expect(s.samples.count == 12 && Set(s.samples.map(\.uid)).count == 12)
+        #expect(s.samples.filter { $0.pickedBy == .random }.count >= 3)
+        #expect(s.samples.contains { $0.pickedBy == .cluster })
+        #expect(!server.seen("HEADER.FIELDS").isEmpty)
+        for verb in ["STORE", "COPY", "EXPUNGE", "SELECT"] { #expect(server.seen(verb).isEmpty) }
+        #expect(try service(server, home: home).samples.map(\.pickedBy) == s.samples.map(\.pickedBy))
+        // More than there are: takes what's left and stops
+        try s.sample(100)
+        await s.wait()
+        #expect(s.job?.failed == false && s.samples.count == 64)
+    }
+
     @Test func missingClaudeKeyStopsBeforeAnything() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server, plan: .claude)
@@ -228,5 +251,46 @@ private let mail: [Int: String] = [
         #expect(c.decide(["promo": 1, "noise": 0.5]).0 == .delete)
         #expect(c.decide(["promo": 0, "noise": 0.5]).0 == .keep)
         #expect(c.decide(["promo": 1, "noise": 0.5, "sender.person": 1]).0 == nil)
+    }
+
+    private func labelled(_ n: Int) -> [(email: Email, decision: Decision)] {
+        (0..<n).map { i in
+            let sale = i % 2 == 0
+            return (
+                Email(uid: "\(i)", subject: sale ? "Sale ends tonight" : "Your rent receipt", sender: sale ? "shop@s.example" : "home@h.example", body: "", date: Date()),
+                sale ? .delete : .keep
+            )
+        }
+    }
+
+    @Test func similarEmailsMoveTheModel() throws {
+        #expect(Similarity(labelled(10)) == nil)
+        let s = try #require(Similarity(labelled(60)))
+        let sale = Email(uid: "x", subject: "Sale ends soon", sender: "shop@s.example", body: "", date: Date())
+        let rent = Email(uid: "y", subject: "Your rent receipt", sender: "home@h.example", body: "", date: Date())
+        #expect(s.deleteShare(sale) > 0.9 && s.deleteShare(rent) < 0.1)
+        #expect(s.adjust(0.6, for: sale) > 0.9 && s.adjust(0.6, for: rent) < 0.1)
+        #expect(s.adjust(Verdict(delete: true, confidence: 0.6), for: rent).delete == false)
+        // Its own label doesn't count: a lone keep among sales still looks like a sale
+        var examples = labelled(60)
+        examples[0].decision = .keep
+        #expect(try #require(Similarity(examples)).deleteShare(examples[0].email) > 0.9)
+    }
+
+    @Test func similarityIsOffUnlessTurnedOnAndNeverMovesClaude() throws {
+        #expect(Config(email: "").similarity != true)
+        var c = Config(email: "")
+        let s = Similarity(labelled(60))
+        #expect(AIDecider(config: c, cache: nil, claude: nil, local: nil, similarity: s)?.similarity != nil)
+        c.plan = .claude
+        #expect(AIDecider(config: c, cache: nil, claude: nil, local: nil, similarity: s)?.similarity == nil)
+    }
+
+    @Test func clusterPicksAreDistinctAndSkipEmptyTexts() {
+        let texts = (0..<96).map { "sale \(["tonight", "today", "now"][$0 % 3]) shop" } + ["", "rent receipt home", "rent receipt home"]
+        var rng = SeededRandom(seed: 3)
+        let picked = ClusterPicker.pick(20, from: texts, using: &rng)
+        #expect(!picked.isEmpty && picked.count <= 20 && Set(picked).count == picked.count && !picked.contains(96))
+        #expect(ClusterPicker.pick(5, from: ["", ""], using: &rng).isEmpty)
     }
 }

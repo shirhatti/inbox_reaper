@@ -284,15 +284,20 @@ final class AIDecider: Sendable {
     let cache: VerdictCache?
     let claude: ClaudeClient?
     let local: LocalClassifier?
+    let similarity: Similarity?  // moves the on-device model's answers only
 
     /// nil when the AI is off.
-    init?(config: Config, cache: VerdictCache?, claude: ClaudeClient?, local: LocalClassifier?) {
+    init?(
+        config: Config, cache: VerdictCache?, claude: ClaudeClient?, local: LocalClassifier?,
+        similarity: Similarity? = nil
+    ) {
         guard let model = config.plan.model else { return nil }
         self.config = config
         self.model = model
         self.cache = cache
         self.claude = claude
         self.local = local
+        self.similarity = model == AIModel.local ? similarity : nil
     }
 
     func decide(_ e: Email, signals: String) async throws -> EmailDecision {
@@ -304,6 +309,7 @@ final class AIDecider: Sendable {
         } catch {
             try Task.checkCancellation()
         }
+        if let similarity, let v = verdict { verdict = similarity.adjust(v, for: e) }
         return Self.decision(verdict, config, model)
     }
 

@@ -39,6 +39,10 @@ public struct Config: Codable, Sendable {
     public var effort = "low"
     /// The AI deletes only at or above this confidence.
     public var deleteConfidence = 0.7
+    /// Lets similar labelled emails move the on-device model's answer. Off until
+    /// `reaper-check labels` shows it helps on labels it wasn't designed on.
+    /// Optional so that settings saved before it existed still load.
+    public var similarity: Bool?
     public var batchSize = 2000
     /// Scan the next page while you review the open one. Off until asked for: with
     /// Claude it spends money by itself.
