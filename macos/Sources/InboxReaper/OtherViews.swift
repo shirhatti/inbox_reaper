@@ -111,7 +111,9 @@ struct AISettings: View {
                     if service.config.plan == .local {
                         LabeledContent("Model on this Mac", value: LocalModel.choices[0].name)
                     }
-                    TextField("Emails per scan", value: $service.config.batchSize, format: .number)
+                    if service.config.plan == .claude {
+                        TextField("Emails per scan", value: $service.config.batchSize, format: .number)
+                    }
                 } header: {
                     Text(service.email)
                 } footer: {

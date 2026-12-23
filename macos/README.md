@@ -23,6 +23,10 @@ You decide by sender, over everything scanned so far. Decisions are kept in
 Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
 confirms each delete until an undo has worked once on the account.
 
+With the on-device model, or none, the app scans by itself in batches of 500 until the
+INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With
+Claude it scans only when asked, because that costs money.
+
 There's no screen for labelling or training now. The engine still has both.
 `Similarity.swift` compares emails by their words. It can
 adjust the on-device model's answers, which is off (`similarity` in `mac-app.json`)

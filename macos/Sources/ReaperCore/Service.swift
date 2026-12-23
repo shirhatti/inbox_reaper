@@ -9,6 +9,13 @@ public struct Job: Sendable, Equatable {
     public var running = true
     public var failed = false
     public var progress: RunProgress?
+    /// Scans that follow one another until the INBOX is done.
+    public var background = false
+}
+
+/// Every email has been scanned.
+private struct NothingLeft: LocalizedError {
+    var errorDescription: String? { "No unreviewed emails left" }
 }
 
 /// One account's cleanup. This file scans; `Senders.swift` holds your decisions
@@ -49,6 +56,13 @@ public final class ReviewService {
     @ObservationIgnored private var cache: VerdictCache?
 
     public static let minEach = 10
+
+    /// Small, so suggestions keep arriving and stopping loses little.
+    @ObservationIgnored var chunk = 500
+    /// Waits after a lost connection, the last one repeating.
+    @ObservationIgnored var retryDelays: [Duration] = [.seconds(60), .seconds(300), .seconds(900)]
+    /// Emails a second lately, for time estimates.
+    public private(set) var scanRate = 0.0
 
     public init(
         email: String, home: URL = AccountFiles.home, local: LocalClassifier? = nil,
@@ -149,6 +163,7 @@ public final class ReviewService {
     }
 
     public func stop() {
+        if job?.background == true { config.paused = true }
         task?.cancel()
         job?.message = "Stopping…"
     }
@@ -170,6 +185,75 @@ public final class ReviewService {
         if Self.commandLineToolIsRunning() {
             throw ReaperError("The command-line Inbox Reaper is running. Quit it first: both use the same files.")
         }
+    }
+
+    // MARK: background scanning
+
+    /// Only free scans run by themselves.
+    public var scansByItself: Bool { config.plan != .claude }
+
+    /// Emails still to scan, counting those done in the running scan.
+    public var leftToScan: Int? {
+        guard let job, job.running, job.kind == .dryRun, let p = job.progress, isScanningNewPage else { return unscanned }
+        return unscanned.map { $0 + p.total - p.processed }
+    }
+
+    /// Carries on where scanning left off, unless you paused it or never started.
+    public func resumeScanning() {
+        guard unscanned != nil, config.paused != true, scansByItself, !isBusy else { return }
+        scanInBackground()
+    }
+
+    /// Scans until the INBOX is done or you pause.
+    public func startScanning() throws {
+        try check()
+        config.paused = false
+        scanInBackground()
+    }
+
+    private func scanInBackground() {
+        job = Job(kind: .dryRun, message: "Scanning", background: true)
+        task = Task {
+            // The Mac may still sleep; the app just isn't slowed down in the background
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Scanning the INBOX")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            var failures = 0
+            var ending = ("Paused", false)
+            scanning: while !Task.isCancelled, scansByItself {
+                do {
+                    try checkCommandLineTool()
+                    let id = try newBatch()
+                    job?.batch = id
+                    _ = try await dryRun(id, chunk) { change in if self.job?.batch == id { change(&self.job!) } }
+                    failures = 0
+                } catch is CancellationError {
+                    break
+                } catch is NothingLeft {
+                    if let last = pages.last(where: { $0.size > 0 }) { try? update(last.id) { $0.remainingAfter = 0 } }
+                    ending = ("The whole INBOX has been scanned", false)
+                    break
+                } catch where Self.isPassing(error) {
+                    let delay = retryDelays[min(failures, retryDelays.count - 1)]
+                    failures += 1
+                    job?.progress = nil
+                    job?.message = "Can't reach the mail server. Trying again in \(delay.formatted(.units(allowed: [.minutes, .seconds], width: .wide)))."
+                    await local?.unload()
+                    do { try await Task.sleep(for: delay) } catch { break scanning }
+                    job?.message = "Scanning"
+                } catch {
+                    ending = (error.localizedDescription, true)
+                    break
+                }
+            }
+            await local?.unload()
+            finish(ending.0, failed: ending.1)
+        }
+    }
+
+    /// Worth trying again later: the connection failed, not the request.
+    private static func isPassing(_ error: Error) -> Bool {
+        error is URLError || (error as? IMAPError)?.reconnect == true
     }
 
     // MARK: dry run
@@ -229,7 +313,7 @@ public final class ReviewService {
             // Emails an undo put back have new numbers, but were scanned already
             let later = all.filter { $0 > after && items[String($0)] == nil }
             let uids = Array(later.prefix(size))
-            guard !uids.isEmpty else { throw ReaperError("No unreviewed emails left") }
+            guard !uids.isEmpty else { throw NothingLeft() }
             let dir = files.batch(id)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try Data(uids.map { "\($0)\n" }.joined().utf8).write(to: dir.appending(path: "uids.txt"))
@@ -254,7 +338,10 @@ public final class ReviewService {
             settle()
             return "Found \(progress.deletes.formatted()) emails to delete out of \(uids.count.formatted())"
         } catch {
-            if batch(id)?.status == .dryRun {
+            if batch(id)?.status == .dryRun, batch(id)?.size == 0 {
+                state.batches.removeAll { $0.id == id }  // never got going: nothing to record
+                try? save()
+            } else if batch(id)?.status == .dryRun {
                 try? update(id) {
                     $0.status = error is CancellationError ? .discarded : .failed
                     $0.error = error is CancellationError ? "stopped" : error.localizedDescription
@@ -277,6 +364,7 @@ public final class ReviewService {
             progress.cost = await claude?.spent ?? 0
             progress.rate = Double(progress.processed) / max(0.001, Date().timeIntervalSince(started))
             report { $0.progress = progress }
+            if progress.processed > 50 { scanRate = scanRate == 0 ? progress.rate : 0.9 * scanRate + 0.1 * progress.rate }
             shown = Date()
         }
         try await pipeline.run(uids, in: mailbox) { @MainActor row in

@@ -210,7 +210,7 @@ private let mail: [Int: String] = [
 
     @Test func survivesADroppedConnectionAndReadsBodies() async throws {
         let server = try await FakeIMAP(mail)
-        server.dropNext = true
+        server.dropFetches = 1
         let s = try service(server)
         try await scan(s)
         let item = try #require(group(s, shop)?.items.first { $0.id == "15" })
@@ -231,6 +231,96 @@ private let mail: [Int: String] = [
         #expect(s.pages[0].status == .ready)
         try s.decide("b@b.example", .keep)
         #expect(s.pages[0].status == .done)
+    }
+
+    @Test func backgroundScanWorksThroughEverythingAndDeletesNothing() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        s.chunk = 2
+        s.resumeScanning()  // never started: waits to be asked
+        #expect(s.job == nil)
+        try s.startScanning()
+        await s.wait()
+        #expect(s.pages.map(\.size) == [2, 2, 2] && s.unscanned == 0 && s.board.suggestions == 4)
+        #expect(s.job?.failed == false && s.state.batches.count == 3)
+        #expect(server.inbox.count == 6 && server.seen("SELECT").isEmpty)
+        // Later, only new mail is scanned
+        server.inbox[20] = message("Your login code")
+        s.resumeScanning()
+        await s.wait()
+        #expect(s.pages.count == 4 && s.board.suggestions == 5)
+    }
+
+    @Test func backgroundScanRetriesLostConnectionsButNotRealFailures() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        s.retryDelays = [.milliseconds(10)]
+        server.dropFetches = 5  // more than the connection's own retry covers
+        try s.startScanning()
+        await s.wait()
+        #expect(s.job?.failed == false && s.unscanned == 0 && s.scanned == 6)
+        server.inbox[20] = message("Hi")
+        server.validity = 8
+        s.resumeScanning()
+        await s.wait()
+        #expect(s.job?.failed == true && s.scanned == 6)
+    }
+
+    @Test func pausingLastsAndDecidingWorksMeanwhile() async throws {
+        let server = try await FakeIMAP(mail)
+        let home = newHome()
+        let s = try service(server, home: home)
+        try await scan(s, 3)
+        s.retryDelays = [.seconds(60)]
+        server.dropFetches = 2
+        try s.startScanning()
+        while s.job?.message.contains("Trying again") != true { try await Task.sleep(for: .milliseconds(5)) }
+        try s.decide(shop, .suggested)
+        while s.moving != nil || !s.board.waiting.isEmpty || server.inbox.count > 4 { try await Task.sleep(for: .milliseconds(5)) }
+        s.stop()
+        await s.wait()
+        #expect(s.job?.message == "Paused" && s.unscanned == 3 && server.inbox.count == 4)
+        let again = try service(server, home: home)
+        again.resumeScanning()
+        #expect(again.job == nil)
+        try again.startScanning()
+        await again.wait()
+        #expect(again.unscanned == 0 && Set(again.board.waiting.map(\.id)) == ["14", "16"])
+    }
+
+    @Test func claudeNeverScansByItself() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 3)
+        s.config.plan = .claude
+        s.resumeScanning()
+        #expect(s.job?.running == false && server.seen("EXAMINE").count == 2)
+    }
+
+    /// A full-size inbox must open and take decisions without a noticeable wait.
+    @Test func staysQuickWithManyEmails() throws {
+        let home = newHome()
+        let files = AccountFiles(home: home, email: "me@example.com")
+        try FileManager.default.createDirectory(at: files.batch(1), withIntermediateDirectories: true)
+        var lines = Data()
+        for i in 1...27_000 {
+            let row = ReportRow(
+                uid: "\(i)", operation: i % 3 == 0 ? "delete" : "keep", reason: "ai_classified", date: Date(timeIntervalSince1970: Double(i) * 10_000),
+                sender: "Sender \(i % 4000) <news\(i % 4000)@shop\(i % 900).example>", subject: "Your weekly offer number \(i) is here")
+            lines += try JSON.encoder().encode(row) + [0x0A]
+        }
+        try lines.write(to: files.batch(1).appending(path: "report.jsonl"))
+        var state = ReviewState(email: "me@example.com")
+        state.batches = [Batch(id: 1, firstUID: 1, lastUID: 27_000, size: 27_000, status: .ready)]
+        try JSON.encoder().encode(state).write(to: files.state)
+        let clock = ContinuousClock()
+        var s: ReviewService!
+        let open = try clock.measure {
+            s = try ReviewService(email: "me@example.com", home: home, claudeKey: { nil }) { throw ReaperError("offline") }
+        }
+        let decide = try clock.measure { try s.decide(s.board.senders[0].address, .keep) }
+        print("TIMING open \(open) decide \(decide)")
+        #expect(s.board.suggestions > 8000)
     }
 
     struct Fixed: LocalClassifier {

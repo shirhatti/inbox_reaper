@@ -14,7 +14,7 @@ final class FakeIMAP: @unchecked Sendable {
     var commands: [String] = []
     var refuseCopy = false
     var uidplus = true
-    var dropNext = false  // close the connection on the next FETCH
+    var dropFetches = 0  // close the connection on this many FETCHes
     private var flagged: Set<Int> = []
     private var listener: NWListener!
     private(set) var port: UInt16 = 0
@@ -85,8 +85,8 @@ final class FakeIMAP: @unchecked Sendable {
             return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Trash\"\r\n" + ok
         }
         if rest.hasPrefix("UID FETCH") {
-            if dropNext {
-                dropNext = false
+            if dropFetches > 0 {
+                dropFetches -= 1
                 return nil
             }
             return uids(w[3]).compactMap { u in

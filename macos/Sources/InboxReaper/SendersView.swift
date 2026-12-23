@@ -136,34 +136,49 @@ struct SendersView: View {
 
     private var status: some View {
         let board = service.board
-        let size = min(service.config.batchSize, service.unscanned ?? .max)
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(board.suggestions == 0 ? "Nothing to decide" : "\(board.suggestions.formatted()) suggested deletes to decide")
                     .font(.headline)
-                Group {
-                    if let left = service.unscanned {
-                        Text(left == 0 ? "The whole INBOX has been scanned" : "\(service.scanned.formatted()) emails scanned, \(left.formatted()) to go")
-                    } else {
-                        Text("Scanning suggests what to delete. It changes nothing in your INBOX.")
-                    }
-                }
-                .font(.callout).foregroundStyle(.secondary)
+                Text(progress).font(.callout).foregroundStyle(.secondary)
             }
             .monospacedDigit()
             Spacer()
-            if service.unscanned != 0, !service.isBusy {
-                Button("Scan \(size.formatted())\(service.unscanned == nil ? "" : " More")") {
-                    app.attempt { try service.scanNextPage(service.config.batchSize) }
+            if let job = service.job, job.background, job.running {
+                ProgressView().controlSize(.small)
+                Button("Pause Scanning") { service.stop() }.disabled(service.config.paused == true)
+            } else if !service.isBusy, service.unscanned != 0 {
+                if service.scansByItself {
+                    Button(service.unscanned == nil ? "Start Scanning" : "Resume Scanning") {
+                        app.attempt { try service.startScanning() }
+                    }
+                    .help("Runs in the background while you decide")
+                } else {
+                    Button("Scan \(min(service.config.batchSize, service.unscanned ?? .max).formatted())\(service.unscanned == nil ? "" : " More")") {
+                        app.attempt { try service.scanNextPage(service.config.batchSize) }
+                    }
+                    .help("Claude reads the emails nothing else can decide. Expect roughly $5 to $8 for 2,000.")
                 }
-                .help(
-                    service.config.plan == .claude
-                        ? "Claude reads the emails nothing else can decide. Expect roughly $5 to $8 for 2,000."
-                        : "Runs while you decide. The model on this Mac reads about one email a second.")
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    private var progress: String {
+        let job = service.job.flatMap { $0.background && $0.running ? $0 : nil }
+        if job != nil, let f = app.modelDownload { return "Getting the on-device model ready, \(f.formatted(.percent.precision(.fractionLength(0))))" }
+        if let job, job.progress == nil, job.message != "Scanning" { return job.message }
+        guard let left = service.leftToScan else {
+            return job == nil ? "Scanning suggests what to delete. It changes nothing in your INBOX." : "Finding your emails"
+        }
+        if left == 0 { return "The whole INBOX has been scanned" }
+        var s = "\(left.formatted()) emails still to scan"
+        if job != nil, service.scanRate > 0 {
+            let time = Duration.seconds(Double(left) / service.scanRate)
+            s += ", about \(time.formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 1)))"
+        }
+        return s
     }
 
     private var waiting: some View {
@@ -188,7 +203,7 @@ struct SendersView: View {
             if senders.isEmpty, oneOffs.isEmpty {
                 ContentUnavailableView(
                     search.isEmpty ? "All caught up" : "No matches", systemImage: search.isEmpty ? "checkmark.circle" : "magnifyingglass",
-                    description: Text(search.isEmpty ? (service.unscanned == 0 ? "Every sender is decided." : "Scan more emails to continue.") : "No sender or subject matches."))
+                    description: Text(search.isEmpty ? (service.unscanned == 0 ? "Every sender is decided." : service.isBusy ? "More suggestions appear as emails are scanned." : "Scan more emails to continue.") : "No sender or subject matches."))
             }
         }
         .onKeyPress("d") { press(.suggested) }
@@ -495,7 +510,8 @@ struct JobBanner: View {
     let service: ReviewService
 
     var body: some View {
-        if let job = service.job {
+        // Background scans report in the status line unless they fail
+        if let job = service.job, !job.background || job.failed {
             HStack(spacing: 12) {
                 if job.failed {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
@@ -519,7 +535,7 @@ struct JobBanner: View {
 
     private func details(_ job: Job) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(job.message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(job.message).lineLimit(3)
             if job.running {
                 if let f = app.modelDownload {
                     ProgressView(value: f) { Text("Getting the on-device model ready").font(.caption) }

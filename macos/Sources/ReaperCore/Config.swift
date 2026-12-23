@@ -43,7 +43,10 @@ public struct Config: Codable, Sendable {
     /// `reaper-check labels` shows it helps on labels it wasn't designed on.
     /// Optional so that settings saved before it existed still load.
     public var similarity: Bool?
+    /// Emails per scan with Claude, which only scans when asked: it costs money.
     public var batchSize = 2000
+    /// You paused background scanning. Optional, as above.
+    public var paused: Bool?
     public var keywords: [String] = []
     public var whitelist: [String] = []
     public var importantExtensions = [".pdf", ".doc", ".docx"]

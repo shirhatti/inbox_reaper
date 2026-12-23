@@ -29,13 +29,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let app, app.isWorking else { return .terminateNow }
+        // A scan carries on where it left off next time; only moves are worth a question
+        guard let app, app.isMoving else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Inbox Reaper is still working"
         alert.informativeText =
-            app.isMoving
-            ? "Emails are being moved. If you quit now, the rest wait in the app until you continue."
-            : "If you quit now, the scan stops. AI answers so far are saved, so running it again won't pay for them twice."
+            "Emails are being moved. If you quit now, the rest wait in the app until you continue."
         alert.addButton(withTitle: "Keep Working")
         alert.addButton(withTitle: "Quit")
         return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
@@ -92,6 +91,8 @@ final class AppModel {
             }
             services[email] = s
             service = s
+            // One scan at a time: they'd share the on-device model
+            if !services.values.contains(where: \.isBusy) { s.resumeScanning() }
         } catch { openError = error.localizedDescription }
     }
 
