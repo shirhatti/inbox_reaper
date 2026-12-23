@@ -7,7 +7,9 @@ import Network
 final class FakeIMAP: @unchecked Sendable {
     let lock = NSLock()
     var inbox: [Int: String] = [:]
-    var trash: [Int] = []
+    var trash: [Int: String] = [:]  // by UID there
+    var move = true
+    private var folder = "INBOX"
     var validity = 7
     var commands: [String] = []
     var refuseCopy = false
@@ -71,9 +73,10 @@ final class FakeIMAP: @unchecked Sendable {
         commands.append(rest)
         let ok = "\(tag) OK done\r\n"
         func uids(_ s: String) -> [Int] { s.components(separatedBy: ",").compactMap(Int.init) }
-        if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1\(uidplus ? " UIDPLUS" : "")\r\n" + ok }
+        if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1\(uidplus ? " UIDPLUS" : "")\(move ? " MOVE" : "")\r\n" + ok }
         if rest.hasPrefix("EXAMINE") || rest.hasPrefix("SELECT") {
-            return "* OK [UIDVALIDITY \(validity)] ok\r\n" + ok
+            folder = rest.contains("Trash") ? "Trash" : "INBOX"
+            return "* OK [UIDVALIDITY \(folder == "Trash" ? 70 : validity)] ok\r\n" + ok
         }
         if rest.hasPrefix("UID SEARCH") {
             return "* SEARCH \(inbox.keys.sorted().map(String.init).joined(separator: " "))\r\n" + ok
@@ -92,17 +95,41 @@ final class FakeIMAP: @unchecked Sendable {
         }
         if rest.hasPrefix("UID COPY") {
             if refuseCopy { return "\(tag) NO quota\r\n" }
-            trash += uids(w[3])
-            return ok
+            return copy(uids(w[3]), tag)
+        }
+        if rest.hasPrefix("UID MOVE") {
+            let reply = copy(uids(w[3]), tag)
+            for u in uids(w[3]) { trash[u] = nil }
+            return reply
         }
         if rest.hasPrefix("UID STORE") {
             flagged.formUnion(uids(w[3]))
             return ok
         }
         if rest.hasPrefix("UID EXPUNGE") {
+            precondition(folder == "INBOX", "never expunge from Trash")
             for u in uids(w[3]) where flagged.contains(u) { inbox[u] = nil }
             return ok
         }
         return ok
+    }
+
+    /// Copies between the INBOX and Trash; Trash numbers start at 501.
+    private func copy(_ uids: [Int], _ tag: String) -> String {
+        var pairs: [(Int, Int)] = []
+        for u in uids {
+            if folder == "INBOX", let m = inbox[u] {
+                let new = (trash.keys.max() ?? 500) + 1
+                trash[new] = m
+                pairs.append((u, new))
+            } else if folder == "Trash", let m = trash[u] {
+                let new = (inbox.keys.max() ?? 0) + 100
+                inbox[new] = m
+                pairs.append((u, new))
+            }
+        }
+        func set(_ x: [Int]) -> String { x.map(String.init).joined(separator: ",") }
+        let code = pairs.isEmpty ? "" : "[COPYUID \(folder == "INBOX" ? 70 : validity) \(set(pairs.map(\.0))) \(set(pairs.map(\.1)))] "
+        return "\(tag) OK \(code)done\r\n"
     }
 }

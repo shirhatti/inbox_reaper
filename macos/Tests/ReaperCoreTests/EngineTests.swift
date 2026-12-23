@@ -19,127 +19,218 @@ private let mail: [Int: String] = [
     let box = server.mailbox
     let s = try ReviewService(email: "me@example.com", home: home, local: local, claudeKey: { nil }) { box }
     s.config.plan = plan
-    s.config.prefetch = false
     return s
 }
 
 @MainActor @Suite(.serialized) struct ServiceTests {
-    @Test func dryRunChangesNothing() async throws {
+    private func scan(_ s: ReviewService, _ n: Int = 6) async throws {
+        try s.scanNextPage(n)
+        await s.wait()
+    }
+    private let shop = "news@shop.example"
+    private func group(_ s: ReviewService, _ address: String) -> SenderGroup? { s.board.senders.first { $0.address == address } }
+    private func newHome() -> URL { FileManager.default.temporaryDirectory.appending(path: UUID().uuidString) }
+
+    @Test func scanningChangesNothing() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
-        try s.scanNextPage(5)
-        await s.wait()
-        #expect(s.current?.status == .ready)
-        #expect(s.current?.size == 5)
-        #expect(s.current?.remainingAfter == 1)
-        #expect(Set(s.items.filter(\.row.isDelete).map(\.id)) == ["11", "13", "14"])
+        try await scan(s, 5)
+        let b = try #require(s.pages.first)
+        #expect(b.status == .ready && b.size == 5 && b.remainingAfter == 1)
+        #expect(s.board.senders.map(\.address) == [shop, "ann.lee@example.org"])
+        #expect(s.board.senders[0].suggested == ["11", "13", "14"] && s.board.senders[0].items.count == 4)
         #expect(server.inbox.count == 6)
-        for verb in ["STORE", "COPY", "EXPUNGE", "SELECT"] { #expect(server.seen(verb).isEmpty) }
+        for verb in ["STORE", "COPY", "MOVE", "EXPUNGE", "SELECT"] { #expect(server.seen(verb).isEmpty) }
     }
 
-    @Test func deletesOnlyMarkedEmails() async throws {
+    @Test func deletesSuggestedAndUndoPutsThemBack() async throws {
+        for move in [true, false] {
+            let server = try await FakeIMAP(mail)
+            server.move = move
+            let home = newHome()
+            let s = try service(server, home: home)
+            try await scan(s)
+            try s.decide(shop, .suggested)
+            #expect(s.board.suggestions == 0 && s.undoWorks == false)  // gone from the list at once
+            await s.wait()
+            #expect(server.inbox.keys.sorted() == [12, 15] && server.trash.count == 4)
+            #expect(s.pages[0].status == .done && s.pages[0].deleted == 4)
+            #expect(UnsubscribeSender.list(s.rows(1, "deleted.jsonl")).first?.count == 4)
+
+            // Undo still works after reopening the app
+            let again = try service(server, home: home)
+            #expect(again.board.senders.map(\.address) == ["ann.lee@example.org"] && again.board.waiting.isEmpty)
+            try again.undo(try #require(again.lastAction).id)
+            await again.wait()
+            #expect(again.actions[0].undone && again.actions[0].error == nil && again.undoWorks)
+            #expect(server.inbox.count == 6 && again.pages[0].status == .ready && again.pages[0].deleted == 0)
+            #expect(group(again, shop)?.suggested.count == 4 && again.rows(1, "deleted.jsonl").isEmpty)
+            // They came back under new numbers: not scanned as new, and can be deleted again
+            #expect(group(again, shop)!.suggested.allSatisfy { Int($0)! > 16 })
+            try again.scanNextPage(6)
+            await again.wait()
+            #expect(again.job?.message == "No unreviewed emails left")
+            try again.decide(shop, .suggested)
+            await again.wait()
+            #expect(server.inbox.keys.sorted() == [12, 15])
+        }
+    }
+
+    @Test func undoBeforeAMoveStartsNeverTouchesMail() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
-        try s.scanNextPage(6)
+        try await scan(s)
+        try s.decide(shop, .suggested)
+        try s.undo(1)
         await s.wait()
-        s.mark(["11", "13", "12"], .delete)  // 12 isn't a proposed delete: ignored
-        s.mark(["16"], .keep)
-        s.mark(["16", "14"], .delete, bulk: true)  // a bulk delete respects "Don't delete"
-        #expect(Set(s.markedForDelete) == ["11", "13", "14"])
-        try s.deleteMarked()
+        #expect(server.inbox.count == 6 && server.seen("COPY").isEmpty && group(s, shop)?.suggested.count == 4)
+    }
+
+    @Test func picksReplaceSuggestions() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s)
+        // 15 was kept by the AI; 16 was suggested; 12 is another sender's
+        try s.decide(shop, .suggested, picked: ["11", "15", "12"])
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [12, 15, 16])
-        #expect(server.trash.sorted() == [11, 13, 14])
-        let b = try #require(s.state.batches.first)
-        #expect(b.status == .done && b.deleted == 3 && b.remaining == 0 && b.inboxAfter == 3)
-        #expect(UnsubscribeSender.list(s.rows(1, "deleted.jsonl")).first?.count == 3)
+        #expect(server.inbox.keys.sorted() == [12, 13, 14, 16])
+        #expect(s.pages[0].status == .done && s.board.waiting.isEmpty)
+    }
+
+    @Test func everythingStillHonoursHardKeeps() async throws {
+        var inbox = mail
+        inbox[17] = message("Your lease").replacingOccurrences(
+            of: "Content-Type: text/plain", with: "Content-Type: text/plain; name=\"lease.pdf\"\r\nContent-Disposition: inline; filename=\"lease.pdf\"")
+        let server = try await FakeIMAP(inbox)
+        let s = try service(server)
+        try await scan(s, 7)
+        try s.decide(shop, .everything)
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 17] && s.actions[0].held == ["17"])
+        #expect(s.board.waiting.isEmpty && s.pages[0].status == .done)
+    }
+
+    @Test func decisionsCarryToLaterScansButNothingMovesByItself() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 3)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 14, 15, 16])
+        try await scan(s, 3)
+        #expect(group(s, shop) == nil && Set(s.board.waiting.map(\.id)) == ["14", "16"])
+        #expect(server.inbox.count == 4 && s.pages[1].status == .ready)
+        try s.applyEarlierDecisions()
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 15] && s.pages[1].status == .done)
+    }
+
+    @Test func keepIsRememberedAndUndoable() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 3)
+        try s.decide(shop, .keep)
+        try await scan(s, 3)
+        #expect(s.board.suggestions == 0 && s.board.waiting.isEmpty && s.pages.map(\.status) == [.done, .done])
+        try s.undo(1)
+        #expect(group(s, shop)?.suggested == ["11", "13"])
+        #expect(server.inbox.count == 6 && server.seen("SELECT").isEmpty)
+    }
+
+    @Test func oneOffsDecideNothingForLater() async throws {
+        let server = try await FakeIMAP([
+            1: message("Your login code", from: "a@a.example"), 2: message("Your login code", from: "b@b.example"),
+            3: message("Your login code", from: "a@a.example"),
+        ])
+        let s = try service(server)
+        try await scan(s, 2)
+        #expect(s.board.oneOffs.count == 2)
+        try s.decideOneOffs(shown: s.board.oneOffs, picked: ["1"])
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [2, 3] && s.pages[0].status == .done && s.board.oneOffs.isEmpty)
+        try await scan(s, 1)
+        #expect(s.board.oneOffs.map(\.id) == ["3"])
     }
 
     @Test func failedCopyToTrashDeletesNothing() async throws {
         let server = try await FakeIMAP(mail)
         server.refuseCopy = true
         let s = try service(server)
-        try s.scanNextPage(6)
+        try await scan(s)
+        try s.decide(shop, .suggested)
         await s.wait()
-        s.mark(["11"], .delete)
-        try s.deleteMarked()
+        #expect(server.inbox.count == 6 && server.seen("STORE").isEmpty)
+        #expect(s.actions[0].error != nil && s.pages[0].status == .ready && s.board.waiting.count == 4)
+        // Trying again works
+        server.refuseCopy = false
+        try s.applyEarlierDecisions()
         await s.wait()
-        #expect(server.inbox.count == 6)
-        #expect(server.seen("STORE").isEmpty)
-        #expect(s.job?.failed == true && s.current?.status == .ready && s.markedForDelete == ["11"])
+        #expect(server.inbox.keys.sorted() == [12, 15] && s.board.waiting.isEmpty)
     }
 
     @Test func refusesPlainExpungeAndRenumberedInbox() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
-        try s.scanNextPage(6)
-        await s.wait()
-        s.mark(["11"], .delete)
+        try await scan(s)
         server.validity = 8
-        try s.deleteMarked()
+        try s.decide(shop, .suggested)
         await s.wait()
-        #expect(s.job?.failed == true && server.inbox.count == 6)
-        server.validity = 7
-        server.uidplus = false
-        try s.deleteMarked()
-        await s.wait()
-        #expect(s.job?.failed == true && server.inbox.count == 6 && server.seen("EXPUNGE").isEmpty)
+        #expect(s.actions[0].error != nil && server.inbox.count == 6)
+        let other = try await FakeIMAP(mail)
+        other.uidplus = false
+        let t = try service(other)
+        try await scan(t)
+        try t.decide(shop, .suggested)
+        await t.wait()
+        #expect(t.actions[0].error != nil && other.inbox.count == 6 && other.seen("EXPUNGE").isEmpty)
     }
 
     @Test func keepsAnEmailThatIsNoLongerTheOneReviewed() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
-        try s.scanNextPage(6)
-        await s.wait()
+        try await scan(s)
         server.inbox[11] = message("Your lease")
-        s.mark(["11", "13"], .delete)
-        try s.deleteMarked()
+        try s.decide(shop, .suggested)
         await s.wait()
-        #expect(server.inbox[11] != nil && server.inbox[13] == nil)
-        #expect(s.job?.message.contains("kept 1") == true)
+        #expect(server.inbox.keys.sorted() == [11, 12, 15] && s.actions[0].held == ["11"])
     }
 
-    @Test func survivesADroppedConnectionAndReloads() async throws {
-        let server = try await FakeIMAP(mail)
-        server.dropNext = true
-        let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        let s = try service(server, home: home)
-        try s.scanNextPage(6)
-        await s.wait()
-        #expect(s.items.count == 6)
-        s.mark(["14"], .delete)
-        let again = try service(server, home: home)
-        #expect(again.current?.status == .ready && again.items.count == 6 && again.markedForDelete == ["14"])
-        server.inbox[14] = nil
-        try again.rescanPage()
-        await again.wait()
-        #expect(again.items.count == 5 && again.markedForDelete.isEmpty && again.pages.count == 1)
-    }
-
-    @Test func pagesAreIndependent() async throws {
+    @Test func undoReportsWhatIsNoLongerInTrash() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
-        for _ in 0..<2 {
-            try s.scanNextPage(3)
-            await s.wait()
-        }
-        let (one, two) = (s.pages[0].id, s.pages[1].id)
-        #expect(s.pages.map(\.size) == [3, 3] && s.unscanned == 0)
-        // Marks survive flipping between pages, and page 2 can be finished first
-        s.show(one)
-        s.mark(["11"], .delete)
-        s.show(two)
-        s.mark(["16"], .delete)
-        try s.deleteMarked()
+        try await scan(s)
+        try s.decide(shop, .suggested)
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [11, 12, 13, 14, 15])
-        #expect(s.openID == one && s.markedForDelete == ["11"])
-        #expect(s.pages.map(\.status) == [.ready, .done])
-        // A stopped or failed rescan leaves the page as it was
-        server.validity = 9
-        try s.rescanPage()
+        server.trash[501] = nil
+        try s.undo(1)
         await s.wait()
-        #expect(s.job?.failed == true && s.items.count == 3 && s.markedForDelete == ["11"])
+        #expect(server.inbox.count == 5 && !s.actions[0].undone && s.actions[0].moved.count == 1)
+        #expect(s.actions[0].error?.contains("1 emails") == true && !s.undoWorks)
+    }
+
+    @Test func survivesADroppedConnectionAndReadsBodies() async throws {
+        let server = try await FakeIMAP(mail)
+        server.dropNext = true
+        let s = try service(server)
+        try await scan(s)
+        let item = try #require(group(s, shop)?.items.first { $0.id == "15" })
+        #expect(try await s.read(item).body.contains("Hello"))
+        server.inbox[15] = message("Something else")
+        await #expect(throws: ReaperError.self) { try await s.read(item) }
+        #expect(server.seen("SELECT").isEmpty)
+    }
+
+    @Test func pagesFinishOnlyWhenEverythingIsDecided() async throws {
+        let server = try await FakeIMAP([
+            1: message("Your login code"), 2: message("Your login code"), 3: message("Your login code", from: "b@b.example"),
+        ])
+        let s = try service(server)
+        try await scan(s, 3)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(s.pages[0].status == .ready)
+        try s.decide("b@b.example", .keep)
+        #expect(s.pages[0].status == .done)
     }
 
     struct Fixed: LocalClassifier {
@@ -161,7 +252,7 @@ private let mail: [Int: String] = [
             let s = try service(server, plan: .local, local: Fixed(verdict: verdict))
             try s.scanNextPage(6)
             await s.wait()
-            #expect(s.current?.proposed == expected)
+            #expect(s.pages.first?.proposed == expected)
         }
     }
 
@@ -172,7 +263,7 @@ private let mail: [Int: String] = [
         let s = try service(server, plan: plan, local: Fixed(loads: false))
         try s.scanNextPage(6)
         await s.wait()
-        #expect(s.job?.failed == true && s.current == nil && server.inbox.count == 6)
+        #expect(s.job?.failed == true && s.pages.isEmpty && server.inbox.count == 6)
     }
 
     @Test func combinerLearnsOnlyFromClaude() throws {
@@ -213,7 +304,7 @@ private let mail: [Int: String] = [
         let s = try service(server, plan: .claude)
         try s.scanNextPage(6)
         await s.wait()
-        #expect(s.job?.failed == true && s.current == nil && s.state.cursor == 0)
+        #expect(s.job?.failed == true && s.pages.isEmpty && s.state.cursor == 0)
         #expect(server.commands.isEmpty)
     }
 }

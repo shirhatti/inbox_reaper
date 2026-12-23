@@ -44,9 +44,6 @@ public struct Config: Codable, Sendable {
     /// Optional so that settings saved before it existed still load.
     public var similarity: Bool?
     public var batchSize = 2000
-    /// Scan the next page while you review the open one. Off until asked for: with
-    /// Claude it spends money by itself.
-    public var prefetch = false
     public var keywords: [String] = []
     public var whitelist: [String] = []
     public var importantExtensions = [".pdf", ".doc", ".docx"]
@@ -80,6 +77,7 @@ public struct AccountFiles: Sendable {
     public var aiCache: URL { root.appending(path: "ai-cache.jsonl") }
     public var aiLabels: URL { root.appending(path: "ai-labels.jsonl") }
     public var history: URL { root.appending(path: "history.json") }
+    public var senders: URL { root.appending(path: "senders.json") }
     public var rules: URL { root.appending(path: "rules.json") }
     public var appConfig: URL { root.appending(path: "mac-app.json") }
 

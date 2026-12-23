@@ -34,7 +34,6 @@ public struct Batch: Codable, Sendable, Identifiable, Equatable {
         case remainingAfter = "remaining_after"
     }
 
-    public var isOpen: Bool { status == .dryRun || status == .ready || status == .deleting }
 }
 
 public struct ReviewState: Codable, Sendable {
@@ -45,10 +44,7 @@ public struct ReviewState: Codable, Sendable {
     public var cursor: Int {
         batches.filter { $0.status != .discarded && $0.status != .failed }.map(\.lastUID).max() ?? 0
     }
-    public var openBatches: [Batch] { batches.filter(\.isOpen) }
 }
-
-public enum Mark: String, Codable, Sendable { case delete, keep }
 
 // MARK: risk
 
@@ -68,6 +64,8 @@ public struct RiskPoint: Sendable, Hashable {
 /// A report row with what the review screen shows about it.
 public struct ReviewItem: Identifiable, Sendable {
     public var row: ReportRow
+    /// The page it was scanned in.
+    public var page: Int
     public var address: String
     public var name: String
     public var category: String
@@ -77,6 +75,12 @@ public struct ReviewItem: Identifiable, Sendable {
     public var id: String { row.uid }
     public var score: Int { points.reduce(0) { $0 + $1.points } }
     public var tier: Tier { score >= 3 ? .high : score >= 1 ? .medium : .low }
+
+    /// Why it might matter, in a few words.
+    public var cautions: String {
+        points.filter { $0.points > 0 && $0.why != Self.lone }.map(\.why).joined(separator: ", ")
+    }
+    private static let lone = "only delete from this sender"
 
     private static let categories: [(String, Rx)] = [
         // Surveys first: one about a credit card is still just a survey
@@ -95,8 +99,9 @@ public struct ReviewItem: Identifiable, Sendable {
     private static let person = Rx(#"[a-z]+[._][a-z]+"#)
     private static let from = Rx(#"^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$"#)
 
-    init(_ row: ReportRow, now: Date) {
+    init(_ row: ReportRow, page: Int, now: Date) {
         self.row = row
+        self.page = page
         let m = Self.from.groups(row.sender)
         let addr = (m?[2] ?? row.sender).stripped.lowercased()
         address = addr.isEmpty ? "(no sender)" : addr
@@ -115,8 +120,8 @@ public struct ReviewItem: Identifiable, Sendable {
     }
 
     /// Items for a report, with risk points for the proposed deletes.
-    public static func build(_ rows: [ReportRow], now: Date = Date()) -> [ReviewItem] {
-        var items = rows.map { ReviewItem($0, now: now) }
+    public static func build(_ rows: [ReportRow], page: Int, now: Date = Date()) -> [ReviewItem] {
+        var items = rows.map { ReviewItem($0, page: page, now: now) }
         var perSender: [String: Int] = [:]
         for i in items where i.row.isDelete { perSender[i.address, default: 0] += 1 }
         let year: TimeInterval = 365 * 86400
@@ -137,7 +142,7 @@ public struct ReviewItem: Identifiable, Sendable {
                 p.append(RiskPoint(points: -1, why: "over 5 years old"))
             }
             if perSender[r.address] == 1, !expired {
-                p.append(RiskPoint(points: 1, why: "only delete from this sender"))
+                p.append(RiskPoint(points: 1, why: Self.lone))
             }
             let local = r.address.components(separatedBy: "@")[0]
             if !automated.matches(local), person.matches(local) {

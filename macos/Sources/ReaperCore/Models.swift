@@ -71,6 +71,9 @@ public struct Email: Codable, Sendable, Identifiable {
     public var body: String
     public var date: Date
     public var attachments: [String] = []
+    /// Every named file in the message, shown inline or attached. Not saved;
+    /// scans use `attachments`, as the Python tool does.
+    var files: [String] = []
     public var hasListUnsubscribe = false
     public var unsubscribe: Unsubscribe?
     public var headers: [String: String] = [:]
@@ -180,6 +183,7 @@ extension Email {
             kept[h.name.lowercased(), default: []].append(MIMEMessage.decodeWords(MIMEMessage.text(h.value)))
         }
         headers = kept.mapValues { string($0.joined(separator: "\n").unicodeScalars.prefix(Self.maxHeader)) }
+        files = walk.compactMap(\.filename).filter { !$0.isEmpty }.map(MIMEMessage.decodeWords)
         if msg.parts != nil {
             attachments = walk.filter(\.isAttachment).compactMap(\.filename).filter { !$0.isEmpty }
                 .map(MIMEMessage.decodeWords)

@@ -39,7 +39,7 @@ struct Pipeline: Sendable {
 
     init(config: Config, rules: RuleSet?, combiner: Combiner?, ai: AIDecider?, aiLabels: URL?) throws {
         if combiner?.needsHistory == true {
-            throw ReaperError("This combiner was trained with mailbox history. Train it again in the Train tab.")
+            throw ReaperError("combiner.json was trained with mailbox history, which this app doesn't use. Remove it from the account's folder.")
         }
         self.config = config
         self.rules = rules

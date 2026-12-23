@@ -12,6 +12,11 @@ public struct MailServer: Sendable {
     }
 }
 
+struct Copies: Sendable {
+    var validity: String?
+    var uids: [String: String] = [:]
+}
+
 struct IMAPError: LocalizedError {
     var message: String
     var reconnect = true  // worth a fresh connection and one retry
@@ -84,7 +89,7 @@ final class IMAPConnection: @unchecked Sendable {
         }
     }
 
-    /// Sends a command and returns its untagged responses; throws unless OK.
+    /// Sends a command and returns its responses, the final OK last; throws unless OK.
     @discardableResult
     func command(_ line: String) async throws -> [Response] {
         tag += 1
@@ -102,7 +107,7 @@ final class IMAPConnection: @unchecked Sendable {
                         let verb = line.words.prefix(2).joined(separator: " ")
                         throw IMAPError(message: "The mail server said no to \(verb): \(status)", reconnect: false)
                     }
-                    return out
+                    return out + [r]
                 } else {
                     if r.text.uppercased().hasPrefix("* BYE"), !line.hasPrefix("LOGOUT") {
                         throw IMAPError(message: "The mail server closed the connection")
@@ -232,7 +237,9 @@ public actor Mailbox {
             connection = c
             opened = nil
         }
-        if opened != open {
+        if open.isEmpty {
+            opened = nil  // the body opens a folder itself
+        } else if opened != open {
             opened = nil
             try await c.command("\(open) INBOX")
             opened = open
@@ -281,27 +288,69 @@ public actor Mailbox {
 
     private static let listed = Rx(#"^\* LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.+)$"#, ignoreCase: true)
 
-    /// Moves messages to the Trash folder. Nothing is removed from the INBOX
-    /// unless the copy to Trash succeeded.
-    func moveToTrash(_ uids: [String]) async throws {
-        if uids.isEmpty { return }
+    private static let copied = Rx(#"COPYUID (\d+) ([\d:,]+) ([\d:,]+)"#)
+
+    /// Where copied messages went: the folder's UIDVALIDITY and old to new UIDs.
+    private static func copies(_ responses: [IMAPConnection.Response]) -> Copies {
+        func expand(_ set: String) -> [Int] {
+            set.split(separator: ",").flatMap { part -> [Int] in
+                let ends = part.split(separator: ":").compactMap { Int($0) }
+                guard let a = ends.first, let b = ends.last, abs(b - a) < 100_000 else { return [] }
+                return Array(min(a, b)...max(a, b))
+            }
+        }
+        var out = Copies()
+        for r in responses {
+            guard let g = copied.groups(r.text) else { continue }
+            let (from, to) = (expand(g[2]), expand(g[3]))
+            guard from.count == to.count else { continue }
+            out.validity = g[1]
+            for (a, b) in zip(from, to) { out.uids[String(a)] = String(b) }
+        }
+        return out
+    }
+
+    private static func trash(_ c: IMAPConnection) async throws -> String {
+        var trash: String?
+        for r in try await c.command("LIST \"\" \"*\"") {
+            guard let g = listed.groups(r.text), g[1].lowercased().contains("\\trash") else { continue }
+            trash = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
+        }
+        guard let trash else { throw IMAPError(message: "No Trash folder found; nothing was moved", reconnect: false) }
+        return trash
+    }
+
+    /// Puts messages from the Trash folder back in the INBOX and returns their
+    /// new UIDs there. Never expunges: that would destroy the message in Gmail.
+    func restore(_ uids: [String], validity: String) async throws -> [String: String] {
+        if uids.isEmpty { return [:] }
         guard uids.allSatisfy({ Int($0) != nil }) else { throw ReaperError("not a message number") }
         let set = uids.joined(separator: ",")
-        try await exclusive("SELECT") { c in
+        return try await exclusive("") { c in
+            let open = try await c.command("SELECT \(try await Self.trash(c))")
+            guard open.lazy.compactMap({ Self.validity.groups($0.text)?[1] }).first == validity else {
+                throw IMAPError(message: "The mail server renumbered the Trash folder. Restore these emails from Trash in your mail app.", reconnect: false)
+            }
+            let verb = c.capabilities.contains("MOVE") ? "MOVE" : "COPY"
+            return Self.copies(try await c.command("UID \(verb) \(set) INBOX")).uids
+        }
+    }
+
+    /// Moves messages to the Trash folder and returns where they went. Nothing
+    /// is removed from the INBOX unless the copy to Trash succeeded.
+    func moveToTrash(_ uids: [String]) async throws -> Copies {
+        if uids.isEmpty { return Copies() }
+        guard uids.allSatisfy({ Int($0) != nil }) else { throw ReaperError("not a message number") }
+        let set = uids.joined(separator: ",")
+        return try await exclusive("SELECT") { c in
             guard c.capabilities.contains("UIDPLUS") else {
                 throw IMAPError(message: "This mail server can't delete chosen messages only; nothing was deleted", reconnect: false)
             }
-            var trash: String?
-            for r in try await c.command("LIST \"\" \"*\"") {
-                guard let g = Self.listed.groups(r.text), g[1].lowercased().contains("\\trash") else { continue }
-                trash = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
-            }
-            guard let trash else {
-                throw IMAPError(message: "No Trash folder found; nothing was deleted", reconnect: false)
-            }
-            try await c.command("UID COPY \(set) \(trash)")
+            let trash = try await Self.trash(c)
+            let copies = Self.copies(try await c.command("UID COPY \(set) \(trash)"))
             try await c.command("UID STORE \(set) +FLAGS (\\Deleted)")
             try await c.command("UID EXPUNGE \(set)")
+            return copies
         }
     }
 }

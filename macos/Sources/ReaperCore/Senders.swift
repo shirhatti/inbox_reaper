@@ -1,0 +1,409 @@
+import Foundation
+
+/// What to do with one sender's emails, now and in later scans.
+public enum Choice: String, Codable, Sendable {
+    case suggested, everything, keep
+}
+
+/// One thing you decided, with enough to undo it.
+public struct SenderAction: Codable, Sendable, Identifiable {
+    public struct Moved: Codable, Sendable {
+        var uid: String
+        var page: Int
+        var trash: String?  // its UID in the Trash folder
+    }
+
+    public var id: Int
+    public var date = Date()
+    /// Nil when it covers several senders.
+    public var address: String?
+    public var name: String
+    public var choice: Choice
+    var replaced: Choice?  // the sender's earlier decision
+    var pages: [Int] = []  // pages in review at the time
+    var spared: [String] = []  // suggested emails you chose to keep
+    /// Emails the last look before a delete refused to move.
+    public var held: [String] = []
+    public var moved: [Moved] = []
+    var trashValidity: String?
+    public var undone = false
+    public var error: String?
+}
+
+/// `senders.json`: your decisions, and what was done about them.
+struct SenderBook: Codable, Sendable {
+    var version = 1
+    var decisions: [String: Choice] = [:]
+    var actions: [SenderAction] = []
+    /// True once an undo has been seen to put emails back in this account's INBOX.
+    var undoWorks = false
+}
+
+public struct SenderGroup: Identifiable, Sendable {
+    public var address: String
+    public var name: String
+    /// Newest first.
+    public var items: [ReviewItem]
+    public var suggested: Set<String> = []
+    public var id: String { address }
+}
+
+/// What's left to decide, worked out from the scans and your decisions.
+public struct SenderBoard: Sendable {
+    /// Undecided senders, most suggested deletes first.
+    public var senders: [SenderGroup] = []
+    /// The suggested email of each sender that has just one.
+    public var oneOffs: [ReviewItem] = []
+    /// Emails your earlier decisions cover that haven't been moved yet.
+    public var waiting: [ReviewItem] = []
+    public var suggestions = 0
+}
+
+enum MoveOp {
+    case move(Int, [String])
+    case restore(Int)
+}
+
+/// Decisions about senders, and the only code that moves emails.
+///
+/// An email goes to Trash only because you chose it or its sender, and only
+/// after a last check that it's still the same email and no hard keep applies.
+extension ReviewService {
+    public var actions: [SenderAction] { book.actions }
+    public var undoWorks: Bool { book.undoWorks }
+    public var scanned: Int { pages.filter { $0.status != .dryRun }.reduce(0) { $0 + $1.size } }
+
+    // MARK: board
+
+    /// Reads a page's emails that haven't been deleted.
+    func load(_ page: Int) {
+        let gone = Set(rows(page, "deleted.jsonl").map(\.uid))
+        for i in ReviewItem.build(rows(page).filter { !gone.contains($0.uid) }, page: page) { items[i.id] = i }
+    }
+
+    private var handled: Set<String> {
+        book.actions.reduce(into: []) { if !$1.undone { $0.formUnion($1.spared + $1.held) } }
+    }
+
+    func refresh() {
+        let inReview = Set(state.batches.filter { $0.status == .ready }.map(\.id))
+        let handled = handled
+        var groups: [String: SenderGroup] = [:]
+        var next = SenderBoard()
+        for i in items.values where !inFlight.contains(i.id) {
+            let open = !handled.contains(i.id)
+            let suggested = open && i.row.isDelete && inReview.contains(i.page)
+            switch book.decisions[i.address] {
+            case .keep: break
+            case .everything: if open { next.waiting.append(i) }
+            case .suggested: if suggested { next.waiting.append(i) }
+            case nil:
+                groups[i.address, default: SenderGroup(address: i.address, name: i.name, items: [])].items.append(i)
+                if suggested { groups[i.address]!.suggested.insert(i.id) }
+            }
+        }
+        let newest: (ReviewItem, ReviewItem) -> Bool = { ($1.row.date, $1.id) < ($0.row.date, $0.id) }
+        next.senders = groups.values.map { g in
+            var g = g
+            g.items.sort(by: newest)
+            g.name = g.items[0].name
+            return g
+        }
+        .sorted { a, b in
+            a.suggested.count != b.suggested.count ? a.suggested.count > b.suggested.count
+                : a.items.count != b.items.count ? a.items.count > b.items.count : a.id < b.id
+        }
+        next.oneOffs = next.senders.filter { $0.suggested.count == 1 }
+            .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
+        next.suggestions = next.senders.reduce(0) { $0 + $1.suggested.count }
+        board = next
+    }
+
+    /// Finishes pages with nothing left to decide, then redraws the board.
+    func settle() {
+        let handled = handled
+        let open = Set(items.values.filter {
+            $0.row.isDelete && !handled.contains($0.id) && book.decisions[$0.address] != .keep
+        }.map(\.page))
+        for b in state.batches where b.status == .ready && !open.contains(b.id) {
+            try? update(b.id) {
+                $0.status = .done
+                $0.finishedAt = Date()
+            }
+        }
+        refresh()
+    }
+
+    private func saveBook() throws {
+        try FileManager.default.createDirectory(at: files.root, withIntermediateDirectories: true)
+        try JSON.encoder().encode(book).write(to: files.senders, options: .atomic)
+    }
+
+    private func edit(_ id: Int, _ change: (inout SenderAction) -> Void) throws {
+        guard let i = book.actions.firstIndex(where: { $0.id == id }) else { return }
+        change(&book.actions[i])
+        try saveBook()
+    }
+
+    // MARK: deciding
+
+    /// Decides a sender. `picked` replaces the suggested emails with your own
+    /// choice of theirs, and keeps the suggested ones you left out.
+    public func decide(_ address: String, _ choice: Choice, picked: Set<String>? = nil) throws {
+        guard let g = board.senders.first(where: { $0.address == address }) else { return }
+        let all = Set(g.items.map(\.id))
+        let chosen = picked.map { $0.intersection(all) } ?? g.suggested
+        try add(
+            SenderAction(
+                id: 0, address: address, name: g.name, choice: choice,
+                spared: choice == .suggested ? Array(g.suggested.subtracting(chosen)) : []),
+            choice == .keep ? [] : choice == .everything ? all : chosen)
+    }
+
+    /// Deletes the picked one-off emails and keeps the rest. Decides nothing
+    /// about later emails from these senders.
+    public func decideOneOffs(shown: [ReviewItem], picked: Set<String>) throws {
+        let ids = Set(shown.map(\.id)).intersection(board.oneOffs.map(\.id))
+        let chosen = ids.intersection(picked)
+        guard !ids.isEmpty else { return }
+        try add(
+            SenderAction(
+                id: 0, name: "One-off emails", choice: chosen.isEmpty ? .keep : .suggested,
+                spared: Array(ids.subtracting(chosen))), chosen)
+    }
+
+    /// Moves the emails that decisions you made earlier cover.
+    public func applyEarlierDecisions() throws {
+        guard !board.waiting.isEmpty else { return }
+        try add(
+            SenderAction(id: 0, name: "Senders you already decided", choice: .suggested), Set(board.waiting.map(\.id)))
+    }
+
+    private func add(_ new: SenderAction, _ uids: Set<String>) throws {
+        try checkCommandLineTool()
+        let old = book
+        var a = new
+        a.id = (book.actions.map(\.id).max() ?? 0) + 1
+        a.pages = state.batches.filter { $0.status == .ready }.map(\.id)
+        if let address = a.address {
+            a.replaced = book.decisions[address]
+            book.decisions[address] = a.choice
+        }
+        book.actions.append(a)
+        do { try saveBook() } catch {
+            book = old
+            throw error
+        }
+        inFlight.formUnion(uids)
+        if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) })) }
+        settle()
+    }
+
+    /// The decision Undo would take back.
+    public var lastAction: SenderAction? { book.actions.last { !$0.undone && !isRestoring($0.id) } }
+
+    public func isRestoring(_ id: Int) -> Bool {
+        restoring == id || ops.contains { if case .restore(id) = $0 { true } else { false } }
+    }
+
+    /// Takes a decision back, returning its emails from Trash to the INBOX.
+    public func undo(_ id: Int) throws {
+        guard let a = book.actions.first(where: { $0.id == id }), !a.undone, !isRestoring(id) else { return }
+        try checkCommandLineTool()
+        // Not started yet: nothing to bring back
+        ops.removeAll {
+            guard case .move(id, let uids) = $0 else { return false }
+            inFlight.subtract(uids)
+            return true
+        }
+        if a.moved.isEmpty, movingID != id { try markUndone(id) } else { enqueue(.restore(id)) }
+        settle()
+    }
+
+    private func markUndone(_ id: Int) throws {
+        guard let a = book.actions.first(where: { $0.id == id }) else { return }
+        if let address = a.address { book.decisions[address] = a.replaced }
+        try edit(id) {
+            $0.undone = true
+            $0.error = nil
+        }
+        for p in a.pages where batch(p)?.status == .done {
+            try update(p) {
+                $0.status = .ready
+                $0.finishedAt = nil
+            }
+        }
+    }
+
+    // MARK: moving
+
+    private func enqueue(_ op: MoveOp) {
+        ops.append(op)
+        guard mover == nil else { return }
+        mover = Task {
+            while !ops.isEmpty { await perform(ops.removeFirst()) }
+            mover = nil
+        }
+    }
+
+    private func perform(_ op: MoveOp) async {
+        switch op {
+        case .move(let id, let uids):
+            movingID = id
+            moving = "Moving \(uids.count.formatted()) to Trash"
+            do { try await move(id, uids) } catch { try? edit(id) { $0.error = error.localizedDescription } }
+            inFlight.subtract(uids)
+        case .restore(let id):
+            restoring = id
+            moving = "Putting emails back"
+            do { try await restore(id) } catch { try? edit(id) { $0.error = error.localizedDescription } }
+        }
+        movingID = nil
+        restoring = nil
+        moving = nil
+        settle()
+    }
+
+    private func mailbox() throws -> Mailbox {
+        if let hands { return hands }
+        let m = try connect()
+        hands = m
+        return m
+    }
+
+    private func move(_ id: Int, _ uids: [String]) async throws {
+        let box = try mailbox()
+        let (validity, before) = try await box.inbox()
+        let present = Set(before.map(String.init))
+        let pages = Set(uids.compactMap { items[$0]?.page })
+        guard pages.allSatisfy({ batch($0)?.uidvalidity == nil || batch($0)?.uidvalidity == validity }) else {
+            throw ReaperError("The mail server renumbered the INBOX since these emails were scanned: nothing was deleted")
+        }
+        items = items.filter { present.contains($0.key) }  // deleted somewhere else
+        let todo = uids.compactMap { items[$0] }
+        var sent: [String] = []
+        defer { for p in pages { countDeleted(p) } }
+        for i in stride(from: 0, to: todo.count, by: Mailbox.deleteBatch) {
+            let chunk = Array(todo[i..<min(i + Mailbox.deleteBatch, todo.count)])
+            var raw: [String: Data] = [:]
+            for j in stride(from: 0, to: chunk.count, by: Mailbox.fetchBatch) {
+                let part = chunk[j..<min(j + Mailbox.fetchBatch, chunk.count)]
+                raw.merge(try await box.fetch(part.map(\.id))) { a, _ in a }
+            }
+            let config = config
+            let sure = await Task.detached { [raw] in
+                chunk.filter { item in
+                    guard let data = raw[item.id] else { return false }
+                    return Self.isSafe(Email(uid: item.id, raw: data), toDelete: item.row, config)
+                }
+            }.value
+            let copies = try await box.moveToTrash(sure.map(\.id))
+            for s in sure {
+                try JSON.append(s.row, to: files.batch(s.page).appending(path: "deleted.jsonl"))
+                items[s.id] = nil
+            }
+            sent += sure.map(\.id)
+            let kept = Set(chunk.map(\.id)).subtracting(sure.map(\.id))
+            try edit(id) {
+                $0.held += kept
+                $0.moved += sure.map { .init(uid: $0.id, page: $0.page, trash: copies.uids[$0.id]) }
+                if let v = copies.validity { $0.trashValidity = v }
+            }
+            moving = "Moving to Trash: \(min(i + chunk.count, todo.count).formatted()) of \(todo.count.formatted())"
+        }
+        let after = Set(try await box.inbox().uids.map(String.init))
+        let stuck = Set(sent).intersection(after)
+        if !stuck.isEmpty {
+            for p in pages {
+                try editLines(p, "deleted.jsonl") { stuck.contains($0.uid) ? nil : $0 }
+                load(p)
+            }
+            try edit(id) { $0.moved.removeAll { stuck.contains($0.uid) } }
+            throw ReaperError("\(stuck.count.formatted()) emails are unexpectedly still in the INBOX")
+        }
+    }
+
+    private func restore(_ id: Int) async throws {
+        guard let a = book.actions.first(where: { $0.id == id }) else { return }
+        let box = try mailbox()
+        let validity = try await box.inbox().validity
+        guard Set(a.moved.map(\.page)).allSatisfy({ batch($0)?.uidvalidity == nil || batch($0)?.uidvalidity == validity }) else {
+            throw ReaperError("The mail server renumbered the INBOX. Restore these emails from Trash in your mail app.")
+        }
+        let known = a.moved.filter { $0.trash != nil }
+        var back: Set<String> = []
+        for i in stride(from: 0, to: known.count, by: Mailbox.deleteBatch) {
+            let chunk = known[i..<min(i + Mailbox.deleteBatch, known.count)]
+            let new = try await box.restore(chunk.map { $0.trash! }, validity: a.trashValidity ?? "")
+            for (page, moved) in Dictionary(grouping: chunk, by: \.page) {
+                var names: [String: String] = [:]
+                for m in moved { names[m.uid] = new[m.trash!] }
+                // Back in the INBOX under new numbers
+                try editLines(page, "report.jsonl") { row in
+                    var row = row
+                    if let n = names[row.uid] { row.uid = n }
+                    return row
+                }
+                try editLines(page, "deleted.jsonl") { names[$0.uid] == nil ? $0 : nil }
+                try edit(id) { $0.moved.removeAll { names[$0.uid] != nil && $0.page == page } }
+                back.formUnion(names.values)
+                load(page)
+                countDeleted(page)
+            }
+        }
+        let missing = back.subtracting(try await box.inbox().uids.map(String.init))
+        let left = (book.actions.first { $0.id == id }?.moved.count ?? 0) + missing.count
+        guard left == 0 else {
+            throw ReaperError("\(left.formatted()) emails couldn't be put back. Look for them in Trash in your mail app.")
+        }
+        if !back.isEmpty { book.undoWorks = true }
+        try markUndone(id)
+    }
+
+    private func countDeleted(_ page: Int) {
+        let n = rows(page, "deleted.jsonl").count
+        try? update(page) {
+            $0.deleted = n
+            $0.marked = n
+        }
+    }
+
+    /// Changes or drops (nil) rows of a page's file, leaving other lines as they are.
+    private func editLines(_ page: Int, _ name: String, _ change: (ReportRow) -> ReportRow?) throws {
+        let url = files.batch(page).appending(path: name)
+        guard let data = try? Data(contentsOf: url) else { return }
+        var out = Data()
+        for line in data.split(separator: 0x0A) {
+            guard let row = try? JSON.decoder.decode(ReportRow.self, from: Data(line)) else {
+                out += line + [0x0A]
+                continue
+            }
+            guard let new = change(row) else { continue }
+            out += (new == row ? Data(line) : try JSON.encoder().encode(new)) + [0x0A]
+        }
+        try out.write(to: url, options: .atomic)
+    }
+
+    /// Last look before a delete: still the reviewed email, and no hard keep applies.
+    nonisolated static func isSafe(_ e: Email, toDelete seen: ReportRow, _ c: Config) -> Bool {
+        var e = e
+        e.attachments = e.files
+        return e.sender == seen.sender && e.subject == seen.subject
+            && Filters.attachments(e, c) == nil && Filters.keywords(e, c) == nil
+            && Filters.whitelist(e, c) == nil
+    }
+
+    // MARK: reading
+
+    /// Fetches one email to read, without marking it read.
+    public func read(_ item: ReviewItem) async throws -> Email {
+        guard let raw = try await mailbox().fetch([item.id])[item.id] else {
+            throw ReaperError("This email is no longer in the INBOX")
+        }
+        let e = Email(uid: item.id, raw: raw)
+        guard e.sender == item.row.sender, e.subject == item.row.subject else {
+            throw ReaperError("The mail server renumbered the INBOX since this email was scanned")
+        }
+        return e
+    }
+}

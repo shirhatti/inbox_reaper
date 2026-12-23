@@ -29,12 +29,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let jobs = app?.runningJobs, !jobs.isEmpty else { return .terminateNow }
+        guard let app, app.isWorking else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Inbox Reaper is still working"
         alert.informativeText =
-            jobs.contains { $0.kind == .delete }
-            ? "Emails are being moved to Trash. If you quit now, the page stays in review and you can finish it later."
+            app.isMoving
+            ? "Emails are being moved. If you quit now, the rest wait in the app until you continue."
             : "If you quit now, the scan stops. AI answers so far are saved, so running it again won't pay for them twice."
         alert.addButton(withTitle: "Keep Working")
         alert.addButton(withTitle: "Quit")
@@ -70,9 +70,8 @@ final class AppModel {
         open()
     }
 
-    var runningJobs: [Job] {
-        services.values.flatMap { [$0.job, $0.prefetchJob] }.compactMap { $0 }.filter(\.running)
-    }
+    var isMoving: Bool { services.values.contains { $0.moving != nil } }
+    var isWorking: Bool { isMoving || services.values.contains(where: \.isBusy) }
 
     private func open() {
         openError = nil
@@ -119,7 +118,7 @@ final class AppModel {
                 config.provider = provider
                 try files.save(config)
                 if !accounts.contains(email) { accounts = (accounts + [email]).sorted() }
-                services[email] = runningJobs.isEmpty ? nil : services[email]
+                services[email] = isWorking ? services[email] : nil
                 selected = email
                 open()
                 NSApp.activate()
@@ -133,22 +132,22 @@ final class AppModel {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case clean = "Clean Up"
+    case senders = "Senders"
+    case decided = "Decided"
     case unsubscribe = "Unsubscribe"
-    case train = "Train"
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .clean: "tray.full"
+        case .senders: "person.2"
+        case .decided: "clock.arrow.circlepath"
         case .unsubscribe: "envelope.badge.shield.half.filled"
-        case .train: "graduationcap"
         }
     }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
-    @State private var page: Page? = .clean
+    @State private var page: Page? = .senders
 
     var body: some View {
         @Bindable var app = app
@@ -169,10 +168,10 @@ struct RootView: View {
         } detail: {
             if let service = app.service {
                 Group {
-                    switch page ?? .clean {
-                    case .clean: CleanView(service: service, goTrain: { page = .train })
+                    switch page ?? .senders {
+                    case .senders: SendersView(service: service)
+                    case .decided: DecidedView(service: service)
                     case .unsubscribe: UnsubscribeView(service: service)
-                    case .train: TrainView(service: service)
                     }
                 }
                 .navigationSubtitle(service.email)

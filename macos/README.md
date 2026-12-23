@@ -11,14 +11,20 @@ scripts/build-app.sh --install   # build, sign, copy to /Applications
 Building needs Xcode with the Metal toolchain
 (`xcodebuild -downloadComponent MetalToolchain`), and macOS 26 on Apple silicon.
 
-- `Sources/ReaperCore`: parsing, rules, combiner, Claude, IMAP, sign-in, pages
+- `Sources/ReaperCore`: parsing, rules, combiner, Claude, IMAP, sign-in, scans.
+  `Senders.swift` holds your decisions and is the only code that moves emails
 - `Sources/ReaperMLX`: on-device yes/no classifier
 - `Sources/InboxReaper`: the interface
 - `Sources/reaper-check` and `scripts/parity.py`: compare decisions with Python's.
   Their files hold email text, so delete them afterwards.
 
-`Similarity.swift` compares emails by their words. The Train tab uses it to pick
-varied emails to label (a quarter stay random, to measure accuracy on). It can also
+You decide by sender, over everything scanned so far. Decisions are kept in
+`senders.json` and offered again for later scans, but nothing moves until you say so.
+Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
+confirms each delete until an undo has worked once on the account.
+
+There's no screen for labelling or training now. The engine still has both.
+`Similarity.swift` compares emails by their words. It can
 adjust the on-device model's answers, which is off (`similarity` in `mac-app.json`)
 until it's shown to help on new labels:
 
@@ -26,7 +32,7 @@ until it's shown to help on new labels:
 reaper-check labels ~/.inbox-reaper/<email> mlx-community/Qwen3.5-4B-MLX-4bit scores.json 2026-12-22T00:00:00Z
 ```
 
-What the interface calls a page is a "batch" on disk, the name the Python tool uses.
+Each scan is a "batch" on disk, the name the Python tool uses.
 
 Test with a copy of the data by setting `INBOX_REAPER_HOME`. Run the tests with:
 
