@@ -5,10 +5,13 @@ public struct MailServer: Sendable {
     public var host: String
     public var port: UInt16 = 993
     public var tls = true
-    public init(host: String, port: UInt16 = 993, tls: Bool = true) {
+    /// Takes an app password rather than an OAuth token.
+    public var password = false
+    public init(host: String, port: UInt16 = 993, tls: Bool = true, password: Bool = false) {
         self.host = host
         self.port = port
         self.tls = tls
+        self.password = password
     }
 }
 
@@ -46,19 +49,21 @@ final class IMAPConnection: @unchecked Sendable {
     }
 
     private let connection: NWConnection
+    private let password: Bool
     private var buffer = Data()
     private var tag = 0
     private(set) var capabilities: Set<String> = []
     static let timeout: TimeInterval = 120
 
     init(_ server: MailServer) {
+        password = server.password
         connection = NWConnection(
             host: .init(server.host), port: .init(rawValue: server.port)!, using: server.tls ? .tls : .tcp)
     }
 
     func close() { connection.cancel() }
 
-    func open(user: String, token: String) async throws {
+    func open(user: String, secret: String) async throws {
         try await deadline { [self] in
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 let once = Once(c)
@@ -78,11 +83,16 @@ final class IMAPConnection: @unchecked Sendable {
                 throw IMAPError(message: "The mail server refused the connection: \(greeting.text)")
             }
         }
-        let auth = Data("user=\(user)\u{1}auth=Bearer \(token)\u{1}\u{1}".utf8).base64EncodedString()
+        let (method, auth) = password
+            ? ("PLAIN", "\u{0}\(user)\u{0}\(secret)")
+            : ("XOAUTH2", "user=\(user)\u{1}auth=Bearer \(secret)\u{1}\u{1}")
         do {
-            _ = try await command("AUTHENTICATE XOAUTH2 \(auth)")
+            _ = try await command("AUTHENTICATE \(method) \(Data(auth.utf8).base64EncodedString())")
         } catch let e as IMAPError where !e.reconnect {
-            throw IMAPError(message: "The mail server rejected the sign-in. Sign in again in Settings.", reconnect: false)
+            throw IMAPError(
+                message: password
+                    ? "The mail server rejected the app password. Check it, or create a new one and enter it in Settings."
+                    : "The mail server rejected the sign-in. Sign in again in Settings.", reconnect: false)
         }
         for r in try await command("CAPABILITY") where r.text.uppercased().hasPrefix("* CAPABILITY") {
             capabilities.formUnion(r.text.uppercased().words)
@@ -230,7 +240,7 @@ public actor Mailbox {
             c = connection
         } else {
             c = IMAPConnection(server)
-            do { try await c.open(user: user, token: try await token(user)) } catch {
+            do { try await c.open(user: user, secret: try await token(user)) } catch {
                 c.close()
                 throw error
             }
@@ -312,11 +322,14 @@ public actor Mailbox {
 
     private static func trash(_ c: IMAPConnection) async throws -> String {
         var trash: String?
+        var named: String?  // for servers that don't say which folder is Trash
         for r in try await c.command("LIST \"\" \"*\"") {
-            guard let g = listed.groups(r.text), g[1].lowercased().contains("\\trash") else { continue }
-            trash = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
+            guard let g = listed.groups(r.text) else { continue }
+            let name = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
+            if g[1].lowercased().contains("\\trash") { trash = name }
+            if ["trash", "\"trash\""].contains(name.lowercased()) { named = name }
         }
-        guard let trash else { throw IMAPError(message: "No Trash folder found; nothing was moved", reconnect: false) }
+        guard let trash = trash ?? named else { throw IMAPError(message: "No Trash folder found; nothing was moved", reconnect: false) }
         return trash
     }
 

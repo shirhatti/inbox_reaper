@@ -323,6 +323,29 @@ private let mail: [Int: String] = [
         #expect(s.board.suggestions > 8000)
     }
 
+    @Test func appPasswordSignsInScansDeletesAndUndoes() async throws {
+        #expect(Provider(email: "me@AOL.com") == .aol && Provider.aol.usesAppPassword && !Provider.gmail.usesAppPassword)
+        let server = try await FakeIMAP(mail)
+        server.password = "token"  // what the test mailbox sends
+        server.marksTrash = false
+        let host = MailServer(host: "127.0.0.1", port: server.port, tls: false, password: true)
+        #expect(try await Accounts.verified("me@example.com", " to ken\n", at: host) == "token")
+        do {
+            _ = try await Accounts.verified("me@example.com", "wrong", at: host)
+            Issue.record("accepted a wrong password")
+        } catch {
+            #expect(error.localizedDescription.contains("app password") && !error.localizedDescription.contains("wrong"))
+        }
+        let s = try service(server)
+        try await scan(s)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(server.inbox.count == 2)
+        try s.undo(1)
+        await s.wait()
+        #expect(server.inbox.count == 6 && s.undoWorks)
+    }
+
     struct Fixed: LocalClassifier {
         var verdict: Verdict?
         var loads = true

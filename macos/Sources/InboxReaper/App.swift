@@ -86,7 +86,7 @@ final class AppModel {
                 .loadConfig(email: email).provider
             let credentials = credentials
             let s = try ReviewService(email: email, local: local) {
-                guard let provider else { throw ReaperError("Choose Gmail or Outlook for \(email) in Settings") }
+                guard let provider else { throw ReaperError("Sign in to \(email) in Settings") }
                 return Mailbox(server: provider.server, user: email) { try await credentials.token(for: $0) }
             }
             services[email] = s
@@ -100,7 +100,7 @@ final class AppModel {
         do { try work() } catch { self.error = error.localizedDescription }
     }
 
-    func signIn(_ address: String, provider: Provider) {
+    func signIn(_ address: String, provider: Provider, appPassword: String? = nil) {
         let email = address.trimmingCharacters(in: .whitespaces).lowercased()
         guard email.contains("@"), !email.contains("/") else {
             error = "Enter a full email address"
@@ -110,10 +110,14 @@ final class AppModel {
         signingIn = email
         signInTask = Task {
             do {
-                try await credentials.signIn(
-                    email, provider: provider,
-                    open: { url in Task { @MainActor in NSWorkspace.shared.open(url) } },
-                    code: { c in Task { @MainActor in self.deviceCode = c } })
+                if let appPassword {
+                    try await credentials.signIn(email, provider: provider, appPassword: appPassword)
+                } else {
+                    try await credentials.signIn(
+                        email, provider: provider,
+                        open: { url in Task { @MainActor in NSWorkspace.shared.open(url) } },
+                        code: { c in Task { @MainActor in self.deviceCode = c } })
+                }
                 let files = AccountFiles(home: AccountFiles.home, email: email)
                 var config = files.loadConfig(email: email)
                 config.provider = provider
@@ -183,7 +187,7 @@ struct RootView: View {
                 ContentUnavailableView {
                     Label("No account yet", systemImage: "envelope")
                 } description: {
-                    Text("Add your Gmail or Outlook address to start.")
+                    Text("Add your Gmail, Outlook or AOL address to start.")
                 } actions: {
                     SettingsLink { Text("Add Account…") }
                 }

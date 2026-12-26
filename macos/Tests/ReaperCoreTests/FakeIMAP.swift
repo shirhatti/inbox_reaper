@@ -14,6 +14,8 @@ final class FakeIMAP: @unchecked Sendable {
     var commands: [String] = []
     var refuseCopy = false
     var uidplus = true
+    var password: String?  // sign in with this instead of a token
+    var marksTrash = true
     var dropFetches = 0  // close the connection on this many FETCHes
     private var flagged: Set<Int> = []
     private var listener: NWListener!
@@ -41,7 +43,7 @@ final class FakeIMAP: @unchecked Sendable {
     }
 
     var mailbox: Mailbox {
-        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false), user: "me@example.com") { _ in "token" }
+        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil), user: "me@example.com") { _ in "token" }
     }
 
     func seen(_ prefix: String) -> [String] { lock.withLock { commands.filter { $0.contains(prefix) } } }
@@ -73,6 +75,10 @@ final class FakeIMAP: @unchecked Sendable {
         commands.append(rest)
         let ok = "\(tag) OK done\r\n"
         func uids(_ s: String) -> [Int] { s.components(separatedBy: ",").compactMap(Int.init) }
+        if let password, rest.hasPrefix("AUTHENTICATE") {
+            let good = "AUTHENTICATE PLAIN " + Data("\0me@example.com\0\(password)".utf8).base64EncodedString()
+            return rest == good ? ok : "\(tag) NO [AUTHENTICATIONFAILED] wrong\r\n"
+        }
         if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1\(uidplus ? " UIDPLUS" : "")\(move ? " MOVE" : "")\r\n" + ok }
         if rest.hasPrefix("EXAMINE") || rest.hasPrefix("SELECT") {
             folder = rest.contains("Trash") ? "Trash" : "INBOX"
@@ -82,7 +88,7 @@ final class FakeIMAP: @unchecked Sendable {
             return "* SEARCH \(inbox.keys.sorted().map(String.init).joined(separator: " "))\r\n" + ok
         }
         if rest.hasPrefix("LIST") {
-            return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Trash\"\r\n" + ok
+            return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren\(marksTrash ? " \\Trash" : "")) \"/\" \"\(marksTrash ? "[Gmail]/" : "")Trash\"\r\n" + ok
         }
         if rest.hasPrefix("UID FETCH") {
             if dropFetches > 0 {

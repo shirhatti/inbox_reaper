@@ -55,6 +55,7 @@ struct AccountSettings: View {
     @Environment(AppModel.self) private var app
     @State private var address = ""
     @State private var provider = Provider.gmail
+    @State private var password = ""
 
     var body: some View {
         Form {
@@ -62,7 +63,13 @@ struct AccountSettings: View {
                 ForEach(app.accounts, id: \.self) { a in
                     LabeledContent(a) {
                         Button(Accounts.isSignedIn(a) ? "Sign In Again" : "Sign In") {
-                            app.signIn(a, provider: Provider(email: a) ?? app.service?.config.provider ?? provider)
+                            let p = Provider(email: a)
+                                ?? AccountFiles(home: AccountFiles.home, email: a).loadConfig(email: a).provider ?? provider
+                            if p.usesAppPassword {
+                                (address, provider) = (a, p)  // needs a password: fill in the form below
+                            } else {
+                                app.signIn(a, provider: p)
+                            }
                         }
                         .disabled(app.signingIn != nil)
                     }
@@ -74,9 +81,21 @@ struct AccountSettings: View {
                 Picker("Provider", selection: $provider) {
                     Text("Gmail").tag(Provider.gmail)
                     Text("Outlook").tag(Provider.outlook)
+                    Text("AOL").tag(Provider.aol)
                 }
-                Button("Sign In…") { app.signIn(address, provider: provider) }
-                    .disabled(!address.contains("@") || app.signingIn != nil)
+                if provider.usesAppPassword {
+                    SecureField("App password", text: $password)
+                    Text("Your normal AOL password won't work here. In [AOL's account security page](https://login.aol.com/account/security), create an app password and paste it above. It's kept in your Mac's keychain.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("Sign In") {
+                        app.signIn(address, provider: provider, appPassword: password)
+                        password = ""
+                    }
+                    .disabled(!address.contains("@") || password.isEmpty || app.signingIn != nil)
+                } else {
+                    Button("Sign In…") { app.signIn(address, provider: provider) }
+                        .disabled(!address.contains("@") || app.signingIn != nil)
+                }
             }
             if let e = app.signingIn {
                 Section {
@@ -85,7 +104,7 @@ struct AccountSettings: View {
                             Text(c.code).font(.title3.monospaced()).textSelection(.enabled)
                         }
                     }
-                    LabeledContent("Waiting for you to sign in to \(e) in your browser") {
+                    LabeledContent(provider.usesAppPassword ? "Checking the password for \(e)" : "Waiting for you to sign in to \(e) in your browser") {
                         Button("Cancel") { app.cancelSignIn() }
                     }
                 }

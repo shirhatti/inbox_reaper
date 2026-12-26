@@ -49,20 +49,30 @@ public enum Keychain {
 }
 
 public enum Provider: String, Codable, Sendable {
-    case gmail, outlook
+    case gmail, outlook, aol
 
     public init?(email: String) {
         switch email.lowercased().rpartition("@").1 {
         case "gmail.com", "googlemail.com": self = .gmail
         case "outlook.com", "hotmail.com", "live.com": self = .outlook
+        case "aol.com", "aim.com": self = .aol
         default: return nil
         }
     }
 
     public var server: MailServer {
-        MailServer(host: self == .gmail ? "imap.gmail.com" : "outlook.office365.com")
+        switch self {
+        case .gmail: MailServer(host: "imap.gmail.com")
+        case .outlook: MailServer(host: "outlook.office365.com")
+        // imap.aol.com shows only 10,000 emails per folder; this one is for reading them all
+        case .aol: MailServer(host: "export.imap.aol.com", password: true)
+        }
     }
 
+    /// Signs in with an app password you create, not in the browser.
+    public var usesAppPassword: Bool { server.password }
+
+    // Browser sign-in, for Gmail and Outlook only.
     // Thunderbird's public client IDs, as in the command-line tool. An installed
     // app's "secret" isn't one: PKCE protects the exchange.
     var clientID: String {
@@ -93,7 +103,7 @@ public struct DeviceCode: Sendable, Equatable {
 public actor Accounts {
     struct Credentials: Codable {
         var provider: Provider
-        var access_token: String
+        var access_token: String  // or the app password
         var refresh_token: String?
         var expires_at: Date?
     }
@@ -119,6 +129,7 @@ public actor Accounts {
     /// A valid access token, refreshed when it expires within five minutes.
     public func token(for email: String) async throws -> String {
         var c = try credentials(email)
+        if c.provider.usesAppPassword { return c.access_token }
         if let e = c.expires_at, e > Date().addingTimeInterval(300) { return c.access_token }
         guard let refresh = c.refresh_token else {
             throw IMAPError(message: "Sign in to \(email) again in Settings.", reconnect: false)
@@ -181,10 +192,27 @@ public actor Accounts {
 
     // MARK: signing in
 
+    /// Saves an app password once the mail server has accepted it.
+    public func signIn(_ email: String, provider: Provider, appPassword: String) async throws {
+        let password = try await Self.verified(email, appPassword, at: provider.server)
+        try store(Credentials(provider: provider, access_token: password), email)
+    }
+
+    /// The password as the server takes it: AOL shows it in groups of four.
+    static func verified(_ email: String, _ password: String, at server: MailServer) async throws -> String {
+        let p = password.filter { !$0.isWhitespace }
+        guard !p.isEmpty else { throw ReaperError("Enter the app password") }
+        let c = IMAPConnection(server)
+        defer { c.close() }
+        try await c.open(user: email, secret: p)
+        return p
+    }
+
     public func signIn(
         _ email: String, provider: Provider, open: @escaping @Sendable (URL) -> Void,
         code: @escaping @Sendable (DeviceCode) -> Void
     ) async throws {
+        guard !provider.usesAppPassword else { throw ReaperError("Enter an app password for \(email) in Settings") }
         let t =
             provider == .gmail
             ? try await redirectFlow(email, open: open) : try await deviceFlow(open: open, code: code)

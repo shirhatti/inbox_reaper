@@ -18,6 +18,9 @@ Building needs Xcode with the Metal toolchain
 - `Sources/reaper-check` and `scripts/parity.py`: compare decisions with Python's.
   Their files hold email text, so delete them afterwards.
 
+Gmail and Outlook sign in through the browser. AOL uses an app password, and its
+`export` server, because the normal one shows only 10,000 emails per folder.
+
 You decide by sender, over everything scanned so far. Decisions are kept in
 `senders.json` and offered again for later scans, but nothing moves until you say so.
 Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
