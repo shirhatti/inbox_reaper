@@ -514,6 +514,7 @@ class GatedOps(FakeOps):
     def __init__(self, n: int = 10):
         super().__init__(n)
         self.release = threading.Event()
+        self.waiting = threading.Event()  # a dry run got that far
         self.dry_runs = 0
 
     async def dry_run(self, uids_path: Path, report_path: Path, progress=None) -> None:
@@ -521,6 +522,7 @@ class GatedOps(FakeOps):
 
         self.dry_runs += 1
         if self.dry_runs > 1:
+            self.waiting.set()
             await asyncio.to_thread(self.release.wait, 5)
         await super().dry_run(uids_path, report_path, progress)
 
@@ -634,6 +636,9 @@ class TestPrefetch:
         ops = GatedOps()
         service = prefetching_service(tmp_path, ops)
         first_batch(service)
+        assert ops.waiting.wait(
+            5
+        )  # its last save is done: only one store writes at once
         restarted = ReviewStore(tmp_path / "state", "me@example.com")
         ops.release.set()
         service.wait()
