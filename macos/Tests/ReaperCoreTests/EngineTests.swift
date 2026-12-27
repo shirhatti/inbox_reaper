@@ -844,6 +844,24 @@ private let mail: [Int: String] = [
         #expect(s.job?.failed == true && s.pages.isEmpty && server.inbox.count == 6)
     }
 
+    @Test func aiGetsHintsWithoutACombiner() async throws {
+        final class Asked: LocalClassifier, @unchecked Sendable {
+            var prompt = ""
+            func classify(_ messages: [ReaperCore.ChatMessage], model: String) async throws -> Verdict {
+                prompt = messages.last!.content
+                return Verdict(delete: true, confidence: 0.9)
+            }
+            func unload() async {}
+        }
+        let asked = Asked()
+        let config = Config(email: "me@example.org")
+        let ai = AIDecider(config: config, cache: nil, claude: nil, local: asked)
+        let p = try Pipeline(config: config, rules: nil, combiner: nil, ai: ai, aiLabels: nil)
+        let raw = "From: Shop <news@shop.example>\r\nSubject: Autumn picks\r\nList-Unsubscribe: <https://shop.example/u>\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\n\r\nHello"
+        _ = try await p.classify(Email(uid: "1", raw: Data(raw.utf8)))
+        #expect(asked.prompt.contains("Automated checks: ") && asked.prompt.contains("has an unsubscribe header"))
+    }
+
     @Test func combinerLearnsOnlyFromClaude() throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         for (uid, model) in [("1", AIModel.claude), ("1", AIModel.local), ("2", AIModel.local)] {

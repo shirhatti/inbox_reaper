@@ -52,19 +52,17 @@ struct Pipeline: Sendable {
         if let d = Filters.deterministic(e, config, rules: rules, heuristics: combiner == nil, now: now) {
             return d
         }
-        var signals = ""
-        var features: FeatureVector = [:]
+        // The AI gets these as hints, combiner or not
+        let features = Features.extract(e, FeatureContext(config: config, rules: rules, now: now))
         if let combiner {
-            features = Features.extract(e, FeatureContext(config: config, rules: rules, now: now))
             let (verdict, p) = combiner.decide(features)
             if let verdict {
                 return EmailDecision(
                     decision: verdict, reason: .combiner, confidence: verdict == .delete ? p : 1 - p)
             }
-            signals = Features.describe(features)
         }
         guard let ai else { return EmailDecision(decision: .keep, reason: .undecided) }
-        let d = try await ai.decide(e, signals: signals)
+        let d = try await ai.decide(e, signals: Features.describe(features))
         if combiner != nil, let aiLabels, d.reason == .aiClassified, d.confidence > 0 {
             let row = AILabel(
                 uid: e.uid, label: d.decision, confidence: d.confidence, model: d.aiModel,
