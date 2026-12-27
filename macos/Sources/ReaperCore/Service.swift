@@ -37,7 +37,8 @@ public final class ReviewService {
     public internal(set) var board = SenderBoard()
     /// What the mover is doing now, for the interface.
     public internal(set) var moving: String?
-    var movingID: Int?
+    var movingIDs: Set<Int> = []
+    @ObservationIgnored var lastBatch: ContinuousClock.Instant?
     var restoring: Int?
     var ops: [MoveOp] = []
     @ObservationIgnored var mover: Task<Void, Never>?

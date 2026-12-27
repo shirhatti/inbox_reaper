@@ -52,6 +52,7 @@ final class FakeIMAP: @unchecked Sendable {
 
     var moveBatch = 50  // what the app is told; `copyLimit` is what's enforced
     var copyLimit = Int.max
+    var unreadable: Set<Int> = []  // a FETCH with one of these fails
     var mailbox: Mailbox {
         var server = MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil, smtp: smtp)
         server.moveBatch = moveBatch
@@ -129,6 +130,7 @@ final class FakeIMAP: @unchecked Sendable {
                 dropFetches -= 1
                 return nil
             }
+            if !unreadable.isDisjoint(with: uids(w[3])) { return "\(tag) NO [SERVERBUG] UID FETCH Server error\r\n" }
             return uids(w[3]).compactMap { u in
                 current[u].map { "* 1 FETCH (BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
             }.joined() + ok

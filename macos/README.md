@@ -74,7 +74,7 @@ INBOX is done, and carries on when it's next opened. Pausing lasts until you res
 Claude it scans only when asked, because that costs money.
 
 Moves wait and try again when the mail server says it's busy, and AOL gets 10 emails at a time: it publishes
-no limit, but refuses bigger copies. A scan that hits a server fault carries on by itself after a minute or more.
+no limit, but refuses bigger copies. Decisions waiting to be carried out share those batches. A scan that hits a server fault carries on by itself after a minute or more.
 
 There's no screen for labelling or training now; the engine still has both. Training > Save 300 Recent
 Emails to Label writes a random pick, weighted to newer mail, to `training/samples.jsonl`.

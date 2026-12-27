@@ -987,6 +987,58 @@ private let mail: [Int: String] = [
         #expect(server.inbox.count == 25)
     }
 
+    @Test func waitingDecisionsShareBatches() async throws {
+        // Nine senders with two emails each
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...18).map { ($0, message("Your verification code", from: "S <s\($0 % 9)@shop.example>")) }))
+        server.moveBatch = 10
+        let s = try service(server)
+        s.moveDelays = [.milliseconds(600)]
+        try await scan(s, 18)
+        s.cooldown = 0.2
+        for i in 0..<9 { try s.decide("s\(i)@shop.example", .everything) }
+        server.busy = ["UID COPY": 1]  // the others become due while the first waits
+        await s.wait()
+        #expect(server.inbox.isEmpty && server.trash.count == 18)
+        #expect(server.seen("UID COPY").count <= 4)  // one refused, the first sender or more, then the rest in tens
+        #expect(s.actions.allSatisfy { $0.moved.count == 2 && $0.error == nil })
+        // Undo still takes back one sender's
+        s.cooldown = 30
+        try s.undo(4)
+        await s.wait()
+        #expect(server.inbox.count == 2 && s.actions[3].undone && s.actions.filter(\.undone).count == 1)
+        #expect(server.inbox.values.allSatisfy { $0.contains("s3@shop.example") })
+    }
+
+    @Test func undoWhileTheServerIsBusyLeavesTheRestAlone() async throws {
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...4).map { ($0, message("Your verification code", from: "S <s\($0)@shop.example>")) }))
+        server.moveBatch = 1
+        let s = try service(server)
+        s.moveDelays = [.milliseconds(400)]
+        try await scan(s, 4)
+        s.cooldown = 0.2
+        for i in 1...4 { try s.decide("s\(i)@shop.example", .everything) }
+        server.busy = ["UID COPY": 1]
+        while s.moving?.contains("slow down") != true { try await Task.sleep(for: .milliseconds(5)) }
+        try s.undo(4)
+        await s.wait()
+        #expect(s.actions[3].undone && s.actions[3].moved.isEmpty)
+        #expect(Array(server.inbox.keys) == [4] && server.trash.count == 3)
+    }
+
+    @Test func oneUnreadableEmailStopsNoOtherSender() async throws {
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...3).map { ($0, message("Your verification code", from: "S <s\($0)@shop.example>")) }))
+        let s = try service(server)
+        s.moveDelays = []
+        try await scan(s, 3)
+        s.cooldown = 0.2
+        for i in 1...3 { try s.decide("s\(i)@shop.example", .everything) }
+        server.unreadable = [2]
+        await s.wait()
+        #expect(Array(server.inbox.keys) == [2] && server.trash.count == 2)
+        #expect(s.actions[1].error != nil && s.actions[1].held.isEmpty && s.actions[0].error == nil && s.actions[2].error == nil)
+        #expect(s.board.waiting.map(\.id) == ["2"])  // for next time
+    }
+
     @Test func scanWaitsOutTemporaryServerFaults() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)

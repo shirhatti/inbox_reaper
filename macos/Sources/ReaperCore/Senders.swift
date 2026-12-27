@@ -298,7 +298,7 @@ extension ReviewService {
             return true
         }
         nap?.cancel()
-        if a.moved.isEmpty, movingID != id { try markUndone(id) } else { enqueue(.restore(id)) }
+        if a.moved.isEmpty, !movingIDs.contains(id) { try markUndone(id) } else { enqueue(.restore(id)) }
         settle()
     }
 
@@ -324,18 +324,27 @@ extension ReviewService {
         nap?.cancel()
         guard mover == nil else { return }
         mover = Task {
-            while let op = await nextOp() { await perform(op) }
+            while let next = await nextOps() { await perform(next) }
             mover = nil
         }
     }
 
     /// Putting emails back starts at once. A delete waits until `cooldown` after
-    /// its own decision, however many others you make meanwhile.
-    private func nextOp() async -> MoveOp? {
+    /// its own decision, however many others you make meanwhile. Those that have
+    /// waited go together, as a server may count commands rather than emails.
+    private func nextOps() async -> [MoveOp]? {
         while !ops.isEmpty {
-            if let i = ops.firstIndex(where: { if case .restore = $0 { true } else { false } }) { return ops.remove(at: i) }
+            if let i = ops.firstIndex(where: { if case .restore = $0 { true } else { false } }) { return [ops.remove(at: i)] }
             let left = nextMove?.timeIntervalSinceNow ?? 0
-            if left <= 0 { return ops.removeFirst() }
+            if left <= 0 {
+                var (ready, n) = ([ops.removeFirst()], 0)
+                if case .move(_, let uids, _) = ready[0] { n = uids.count }
+                while case .move(_, let uids, let due)? = ops.first, due <= Date(), n + uids.count <= Self.together {
+                    ready.append(ops.removeFirst())
+                    n += uids.count
+                }
+                return ready
+            }
             let sleep = Task { _ = try? await Task.sleep(for: .seconds(left)) }
             nap = sleep
             await sleep.value
@@ -343,6 +352,9 @@ extension ReviewService {
         }
         return nil
     }
+
+    /// The most emails of different decisions to move in one go.
+    static let together = 100
 
     /// When the next queued delete may start.
     public var nextMove: Date? {
@@ -362,7 +374,7 @@ extension ReviewService {
         ops.reduce(0) { n, op in if case .move(id, let uids, _) = op { n + uids.count } else { n } }
     }
 
-    private func perform(_ op: MoveOp) async {
+    private func perform(_ next: [MoveOp]) async {
         var again = false
         if let box = try? mailbox() {
             await box.bePatient(moveDelays) { delay in
@@ -373,29 +385,31 @@ extension ReviewService {
                 }
             }
         }
-        switch op {
-        case .move(let id, let uids, _):
-            movingID = id
-            moving = "Moving \(uids.count.formatted()) to Trash"
-            var moved = true
-            do {
-                let archived = uids.filter(Archive.isArchived)
-                if archived.count < uids.count { try await move(id, uids.filter { !Archive.isArchived($0) }) }
-                if !archived.isEmpty { try await moveArchived(id, archived, try mailbox()) }
-            } catch {
-                moved = false
-                try? edit(id) { $0.error = error.localizedDescription }
-            }
-            inFlight.subtract(uids)
-            unsubscribe(after: id)
-            // A scan may have found more while this waited. Not after a failure, which would repeat
-            again = moved
-        case .restore(let id):
+        if case .restore(let id) = next[0] {
             restoring = id
             moving = "Putting emails back"
             do { try await restore(id) } catch { try? edit(id) { $0.error = error.localizedDescription } }
+        } else {
+            var chosen: [Int: [String]] = [:]
+            for case .move(let id, let uids, _) in next { chosen[id] = uids }
+            movingIDs = Set(chosen.keys)
+            moving = "Moving \(chosen.values.reduce(0) { $0 + $1.count }.formatted()) to Trash"
+            var moved = await move(chosen.mapValues { $0.filter { !Archive.isArchived($0) } }.filter { !$0.value.isEmpty })
+            for (id, uids) in chosen {
+                let archived = uids.filter(Archive.isArchived)
+                if !archived.isEmpty {
+                    do { try await moveArchived(id, archived, try mailbox()) } catch {
+                        moved = false
+                        try? edit(id) { $0.error = error.localizedDescription }
+                    }
+                }
+                inFlight.subtract(uids)
+                unsubscribe(after: id)
+            }
+            // A scan may have found more while this waited. Not after a failure, which would repeat
+            again = moved
         }
-        movingID = nil
+        movingIDs = []
         restoring = nil
         moving = nil
         settle()
@@ -409,28 +423,63 @@ extension ReviewService {
         return m
     }
 
-    private func move(_ id: Int, _ uids: [String]) async throws {
+    /// Moves the emails of several decisions in shared batches. Only the
+    /// decisions with emails left behind get the error; false if any did.
+    private func move(_ chosen: [Int: [String]]) async -> Bool {
+        if chosen.isEmpty { return true }
+        var left = chosen.mapValues(Set.init)
+        do {
+            try await move(chosen, &left)
+            return true
+        } catch {
+            let behind = left.filter { !$0.value.isEmpty }.keys
+            for id in behind.isEmpty ? Array(chosen.keys) : Array(behind) {
+                try? edit(id) { $0.error = error.localizedDescription }
+            }
+            return false
+        }
+    }
+
+    private func move(_ chosen: [Int: [String]], _ left: inout [Int: Set<String>]) async throws {
         let box = try mailbox()
         let (validity, before) = try await box.inbox()
         let present = Set(before.map(String.init))
-        let pages = Set(uids.compactMap { items[$0]?.page })
+        var owner: [String: Int] = [:]
+        for id in chosen.keys.sorted() { for u in chosen[id]! where owner[u] == nil { owner[u] = id } }
+        let pages = Set(owner.keys.compactMap { items[$0]?.page })
         guard pages.allSatisfy({ batch($0)?.uidvalidity == nil || batch($0)?.uidvalidity == validity }) else {
             throw ReaperError("The mail server renumbered the INBOX since these emails were scanned: nothing was deleted")
         }
         items = items.filter { present.contains($0.key) }  // deleted somewhere else
-        let todo = uids.compactMap { items[$0] }
-        var sent: [String] = []
+        let todo = chosen.keys.sorted().flatMap { id in chosen[id]!.filter { owner[$0] == id }.compactMap { items[$0] } }
+        for id in chosen.keys { left[id] = Set(todo.map(\.id).filter { owner[$0] == id }) }
+        var sent: Set<String> = []
+        var unread: Set<String> = []
         defer { for p in pages { countDeleted(p) } }
         // Big emails are held in memory a few at a time
-        let step = todo.contains { (storage?.sizes[$0.id] ?? 0) >= Self.bigEmail } ? Self.bigBatch : box.server.moveBatch
-        for i in stride(from: 0, to: todo.count, by: step) {
-            if i > 0 { try await Task.sleep(for: box.server.moveGap) }
-            let chunk = Array(todo[i..<min(i + step, todo.count)])
+        let isBig = { [storage] (i: ReviewItem) in (storage?.sizes[i.id] ?? 0) >= Self.bigEmail }
+        let batches = [(todo.filter { !isBig($0) }, box.server.moveBatch), (todo.filter(isBig), min(Self.bigBatch, box.server.moveBatch))]
+            .flatMap { list, n in stride(from: 0, to: list.count, by: n).map { Array(list[$0..<min($0 + n, list.count)]) } }
+        var done = 0
+        for all in batches {
+            done += all.count
+            if let last = lastBatch { try await Task.sleep(until: last + box.server.moveGap, clock: .continuous) }
+            // Undone while waiting: stays where it is
+            let undone = all.filter { isRestoring(owner[$0.id]!) }
+            if !undone.isEmpty {
+                book.returned = (book.returned ?? []).union(undone.map(\.id))
+                for u in undone { left[owner[u.id]!]?.remove(u.id) }
+            }
+            let chunk = all.filter { !isRestoring(owner[$0.id]!) }
+            if chunk.isEmpty { continue }
             var raw: [String: Data] = [:]
             for j in stride(from: 0, to: chunk.count, by: Mailbox.fetchBatch) {
                 let part = chunk[j..<min(j + Mailbox.fetchBatch, chunk.count)]
                 raw.merge(try await box.fetch(part.map(\.id))) { a, _ in a }
             }
+            // The server didn't hand these over: not checked, so not moved, but not held back for good
+            let missing = Set(chunk.map(\.id)).subtracting(raw.keys)
+            unread.formUnion(missing)
             let config = config
             let sure = await Task.detached { [raw] in
                 chunk.filter { item in
@@ -439,28 +488,40 @@ extension ReviewService {
                 }
             }.value
             let copies = try await box.moveToTrash(sure.map(\.id))
+            lastBatch = .now
             for s in sure {
                 try JSON.append(s.row, to: files.batch(s.page).appending(path: "deleted.jsonl"))
                 items[s.id] = nil
             }
-            sent += sure.map(\.id)
-            let kept = Set(chunk.map(\.id)).subtracting(sure.map(\.id))
-            try edit(id) {
-                $0.held += kept
-                $0.moved += sure.map { .init(uid: $0.id, page: $0.page, trash: copies.uids[$0.id]) }
-                if let v = copies.validity { $0.trashValidity = v }
+            sent.formUnion(sure.map(\.id))
+            let kept = Set(chunk.map(\.id)).subtracting(sure.map(\.id)).subtracting(missing)
+            for (id, mine) in Dictionary(grouping: chunk, by: { owner[$0.id]! }) {
+                let ids = Set(mine.map(\.id))
+                try edit(id) {
+                    $0.held += kept.intersection(ids)
+                    $0.moved += sure.filter { ids.contains($0.id) }.map { .init(uid: $0.id, page: $0.page, trash: copies.uids[$0.id]) }
+                    if let v = copies.validity { $0.trashValidity = v }
+                }
+                left[id]?.subtract(ids.subtracting(missing))
             }
-            moving = "Moving to Trash: \(min(i + chunk.count, todo.count).formatted()) of \(todo.count.formatted())"
+            moving = "Moving to Trash: \(done.formatted()) of \(todo.count.formatted())"
         }
         let after = Set(try await box.inbox().uids.map(String.init))
-        let stuck = Set(sent).intersection(after)
+        let stuck = sent.intersection(after)
         if !stuck.isEmpty {
             for p in pages {
                 try editLines(p, "deleted.jsonl") { stuck.contains($0.uid) ? nil : $0 }
                 load(p)
             }
-            try edit(id) { $0.moved.removeAll { stuck.contains($0.uid) } }
+            for (id, uids) in Dictionary(grouping: stuck, by: { owner[$0]! }) {
+                try edit(id) { $0.moved.removeAll { stuck.contains($0.uid) } }
+                left[id]?.formUnion(uids)
+            }
             throw ReaperError("\(stuck.count.formatted()) emails are unexpectedly still in the INBOX")
+        }
+        let failed = unread.intersection(after)
+        guard failed.isEmpty else {
+            throw ReaperError("The mail server couldn't show \(failed.count.formatted()) emails, so they're still in the INBOX")
         }
     }
 
