@@ -78,7 +78,11 @@ extension ReviewService {
         guard !dates.isEmpty || unscanned == 0 else { return nil }
         let here = Set(items.keys).subtracting(inFlight)
         let waiting = Set(board.waiting.map(\.id)).subtracting(book.returned ?? [])
-        let reports = pages.map { files.batch($0.id).appending(path: "report.jsonl") }
+        // A running page writes its report before its emails are in `items`:
+        // missing there, they'd look deleted. The server's dates cover them.
+        let reports = pages.filter { $0.status != .dryRun }.map { files.batch($0.id).appending(path: "report.jsonl") }
+        // Until everything is scanned, later mail is only partly known
+        let now = unscanned == 0 ? Date() : storage?.asked ?? Date()
         let began = unsubscribed.values.filter(\.succeeded).map(\.at).min()
         return await Task.detached {
             var emails: [(date: Date, stayed: Bool, waiting: Bool)] = []
@@ -87,7 +91,7 @@ extension ReviewService {
                 emails.append((dates[row.uid] ?? row.date, here.contains(row.uid), waiting.contains(row.uid)))
             }
             for (uid, date) in dates where !seen.contains(uid) { emails.append((date, true, false)) }
-            return IncomingRate.build(emails, began: began)
+            return IncomingRate.build(emails, began: began, now: now)
         }.value
     }
 }

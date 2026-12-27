@@ -80,7 +80,7 @@ struct HomeView: View {
         if service.unscanned != 0 { ScanStatus(service: service) }
         if let rate, !rate.days.isEmpty {
             headline(rate)
-            chart(rate, Array(rate.days.suffix(span.days)), preview: d.waitingPerDay >= 0.1)
+            chart(rate, Array(rate.days.suffix(span.days)), preview: service.unscanned == 0 && d.waitingPerDay >= 0.1)
                 .frame(height: 270)
         } else if service.loadingStorage, service.storage == nil {
             ProgressView("Counting your emails").frame(maxWidth: .infinity).frame(height: 300)

@@ -6,6 +6,8 @@ public struct Storage: Sendable {
     var sizes: [String: Int]
     /// When the server got each, by UID.
     var dates: [String: Date] = [:]
+    /// When the server was asked.
+    var asked = Date()
     /// Big archived emails, once listed.
     var archive: Archive?
     /// Why archived emails aren't listed yet, or at all.

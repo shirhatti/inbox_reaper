@@ -303,6 +303,18 @@ private let mail: [Int: String] = [
         }
         #expect(try await sums() == [4, 4, 4])  // the first 6 days only feed the average
         #expect(s.pages.isEmpty && server.seen("BODY").isEmpty)
+        // A page still being scanned has a report, but nothing was deleted
+        let dir = s.files.batch(1)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let rows = mail.keys.map { #"{"uid":"\#($0)","operation":"delete","reason":"ai_classified","date":"2026-01-01T00:00:00Z","sender":"A <a@x.example>","subject":"Hi"}"# + "\n" }.joined()
+        try Data(rows.utf8).write(to: dir.appending(path: "report.jsonl"))
+        s.state.batches = [Batch(id: 1, firstUID: 11, lastUID: 16, size: 6, status: .dryRun)]
+        #expect(try await sums() == [4, 4, 4])
+        // It does see that report: finished without its emails, they'd be gone
+        s.state.batches[0].status = .ready
+        #expect(try await sums() == [4, 0, 0])
+        s.state.batches = []
+        try FileManager.default.removeItem(at: dir)
         // Deleted emails still arrived, and undone ones aren't counted twice
         try await scan(s)
         try s.decide(shop, .suggested)
