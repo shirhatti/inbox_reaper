@@ -364,6 +364,15 @@ extension ReviewService {
 
     private func perform(_ op: MoveOp) async {
         var again = false
+        if let box = try? mailbox() {
+            await box.bePatient(moveDelays) { delay in
+                Task { @MainActor [weak self] in
+                    guard let self, self.moving != nil else { return }
+                    let time = (Date() + TimeInterval(delay.components.seconds)).formatted(date: .omitted, time: .shortened)
+                    self.moving = "The mail server asked us to slow down. Carrying on at \(time)"
+                }
+            }
+        }
         switch op {
         case .move(let id, let uids, _):
             movingID = id
@@ -413,8 +422,9 @@ extension ReviewService {
         var sent: [String] = []
         defer { for p in pages { countDeleted(p) } }
         // Big emails are held in memory a few at a time
-        let step = todo.contains { (storage?.sizes[$0.id] ?? 0) >= Self.bigEmail } ? Self.bigBatch : Mailbox.deleteBatch
+        let step = todo.contains { (storage?.sizes[$0.id] ?? 0) >= Self.bigEmail } ? Self.bigBatch : box.server.moveBatch
         for i in stride(from: 0, to: todo.count, by: step) {
+            if i > 0 { try await Task.sleep(for: box.server.moveGap) }
             let chunk = Array(todo[i..<min(i + step, todo.count)])
             var raw: [String: Data] = [:]
             for j in stride(from: 0, to: chunk.count, by: Mailbox.fetchBatch) {
@@ -464,8 +474,9 @@ extension ReviewService {
         let archived = try await restoreArchived(id, a, box)
         let known = a.moved.filter { $0.trash != nil && $0.folder == nil }
         var back: Set<String> = []
-        for i in stride(from: 0, to: known.count, by: Mailbox.deleteBatch) {
-            let chunk = known[i..<min(i + Mailbox.deleteBatch, known.count)]
+        for i in stride(from: 0, to: known.count, by: box.server.moveBatch) {
+            if i > 0 { try await Task.sleep(for: box.server.moveGap) }
+            let chunk = known[i..<min(i + box.server.moveBatch, known.count)]
             let new = try await box.restore(chunk.map { $0.trash! }, validity: a.trashValidity ?? "")
             for (page, moved) in Dictionary(grouping: chunk, by: \.page) {
                 var names: [String: String] = [:]

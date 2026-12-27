@@ -174,6 +174,7 @@ extension ReviewService {
         let known = Dictionary(uniqueKeysWithValues: archive.items.map { ($0.id, $0) })
         let todo = ids.compactMap { known[$0] }
         for i in stride(from: 0, to: todo.count, by: Self.bigBatch) {
+            if i > 0 { try await Task.sleep(for: box.server.moveGap) }
             let chunk = Array(todo[i..<min(i + Self.bigBatch, todo.count)])
             let raw = try await box.fetch(chunk.map { Archive.uid($0.id) }, in: archive)
             let config = config
@@ -201,8 +202,9 @@ extension ReviewService {
     func restoreArchived(_ id: Int, _ a: SenderAction, _ box: Mailbox) async throws -> Bool {
         var back = false
         for (folder, moved) in Dictionary(grouping: a.moved.filter { $0.folder != nil && $0.trash != nil }, by: { $0.folder! }) {
-            for i in stride(from: 0, to: moved.count, by: Mailbox.deleteBatch) {
-                let chunk = moved[i..<min(i + Mailbox.deleteBatch, moved.count)]
+            for i in stride(from: 0, to: moved.count, by: box.server.moveBatch) {
+                if i > 0 { try await Task.sleep(for: box.server.moveGap) }
+                let chunk = moved[i..<min(i + box.server.moveBatch, moved.count)]
                 let new = try await box.restore(chunk.map { $0.trash! }, validity: a.trashValidity ?? "", to: folder)
                 try edit(id) { $0.moved.removeAll { $0.folder == folder && $0.trash.map { new[$0] != nil } == true } }
                 if !new.isEmpty { back = true }

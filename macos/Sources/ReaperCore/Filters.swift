@@ -141,11 +141,17 @@ enum Expiry {
         return days.contains { $0.matches(text) } ? .days : .forever
     }
 
+    /// Proof that something about an account changed: a record, though its text
+    /// often mentions a code.
+    private static let changed = Rx(
+        #"\bchange[- ]of[- ]address\b|\b(password|user ?name|user ?id|address|phone|e-?mail)\b.*\b(changed|updated|has been reset)\b"#,
+        ignoreCase: true)
+
     static func age(_ e: Email, now: Date) -> TimeInterval { max(0, now.timeIntervalSince(e.date)) }
 
     /// Keep fresh one-time codes and sign-in links; delete them after an hour.
     static func check(_ e: Email, now: Date) -> EmailDecision? {
-        guard lifetime(e) == .minutes else { return nil }
+        guard lifetime(e) == .minutes, !changed.matches(e.subject) else { return nil }
         let a = age(e, now: now)
         if a <= fresh { return EmailDecision(decision: .keep, reason: .timeSensitive, confidence: 0.9) }
         return a > 3600 ? EmailDecision(decision: .delete, reason: .expired, confidence: 0.9) : nil

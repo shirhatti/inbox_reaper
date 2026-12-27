@@ -76,11 +76,10 @@ enum Prompts {
 
         """
 
-    /// The on-device model reads this much of the body: none. It gets the
-    /// subject, and the checks' summary of the whole email. On 300 labelled
-    /// emails that found 181 of 227 deletes with 10 wrong; 500 characters
-    /// found 159 with 9 wrong and took twice as long.
-    static let localBody = 0
+    /// The on-device model reads this much of the body, and the checks' summary
+    /// of the whole email. On 300 labelled emails, with `AIModel.localBar`, 98%
+    /// of its deletes were right; with the subject alone, no bar passed 97%.
+    static let localBody = 200
 
     private static let ask =
         "Answer with the category, how long this kind of email stays useful (minutes, days or forever), whether it is marketing, whether to delete it today, and your confidence in that delete/keep decision."
@@ -321,7 +320,8 @@ final class AIDecider: Sendable {
     }
 
     static func decision(_ v: Verdict?, _ c: Config, _ model: String) -> EmailDecision {
-        let delete = v.map { $0.wantsDelete && $0.confidence >= c.deleteConfidence } ?? false
+        let bar = model == AIModel.local ? max(c.deleteConfidence, AIModel.localBar) : c.deleteConfidence
+        let delete = v.map { $0.wantsDelete && $0.confidence >= bar } ?? false
         return EmailDecision(
             decision: delete ? .delete : .keep, reason: .aiClassified, confidence: v?.confidence ?? 0,
             aiModel: model)
@@ -365,12 +365,18 @@ struct AILabel: Codable {
 
     static let question = "keep_or_delete"
 
+    /// Changes with what the on-device model reads and its bar, so the fast
+    /// path never learns from answers it would no longer give.
+    static func question(for model: String?) -> String {
+        model == AIModel.local ? "\(question)_\(Prompts.localBody)_\(AIModel.localBar)" : question
+    }
+
     /// Claude's answers only: the on-device model's confidence is scaled to fit
     /// its own delete bar, so 90% doesn't mean the same thing.
     static func latest(_ url: URL, model: String) -> [AILabel] {
         var seen: Set<String> = []
         return JSON.lines(AILabel.self, at: url).reversed()
-            .filter { $0.model == model && $0.question == question && seen.insert($0.uid).inserted }.reversed()
+            .filter { $0.model == model && $0.question == question(for: model) && seen.insert($0.uid).inserted }.reversed()
     }
 
     static func examples(_ url: URL, excluding: Set<String>) -> [TrainingExample] {

@@ -9,6 +9,9 @@ public struct MailServer: Sendable {
     public var password = false
     /// Where the account sends from.
     public var smtp: SMTPServer?
+    /// The most emails to move in one command, and the pause between moves.
+    public var moveBatch = 50
+    public var moveGap: Duration = .zero
     public init(host: String, port: UInt16 = 993, tls: Bool = true, password: Bool = false, smtp: SMTPServer? = nil) {
         self.smtp = smtp
         self.host = host
@@ -26,6 +29,8 @@ struct Copies: Sendable {
 struct IMAPError: LocalizedError {
     var message: String
     var reconnect = true  // worth a fresh connection and one retry
+    var temporary: Temporary?  // the server refused, but says it may not next time (RFC 5530)
+    enum Temporary { case fault, busy }
     var errorDescription: String? { message }
 }
 
@@ -57,6 +62,14 @@ final class IMAPConnection: @unchecked Sendable {
     private var tag = 0
     private(set) var capabilities: Set<String> = []
     static let timeout: TimeInterval = 120
+    private static let fault = Rx(#"^NO \[SERVERBUG\]"#, ignoreCase: true)
+    /// The standard codes, then how Gmail and Outlook say it.
+    private static let busy = Rx(
+        #"^NO \[(LIMIT|UNAVAILABLE|INUSE)\]|^(NO|BAD) .*(command or bandwidth limits|request is throttled)"#, ignoreCase: true)
+    /// How long to wait before sending a temporarily refused command again.
+    /// The server did nothing, so sending just that command again is safe.
+    var patience: [Duration] = []
+    var onWait: (@Sendable (Duration) -> Void)?
 
     init(_ server: MailServer) {
         password = server.password
@@ -91,7 +104,7 @@ final class IMAPConnection: @unchecked Sendable {
             : ("XOAUTH2", "user=\(user)\u{1}auth=Bearer \(secret)\u{1}\u{1}")
         do {
             _ = try await command("AUTHENTICATE \(method) \(Data(auth.utf8).base64EncodedString())")
-        } catch let e as IMAPError where !e.reconnect {
+        } catch let e as IMAPError where !e.reconnect && e.temporary == nil {
             throw IMAPError(
                 message: password
                     ? "The mail server rejected the app password. Check it, or create a new one and enter it in Settings."
@@ -105,6 +118,18 @@ final class IMAPConnection: @unchecked Sendable {
     /// Sends a command and returns its responses, the final OK last; throws unless OK.
     @discardableResult
     func command(_ line: String) async throws -> [Response] {
+        for delay in patience {
+            do { return try await once(line) } catch let e as IMAPError where e.temporary != nil {
+                // A FETCH may fail over one bad email: the caller tries them singly
+                if e.temporary == .fault, line.hasPrefix("UID FETCH") { throw e }
+                onWait?(delay)
+                try await Task.sleep(for: delay)
+            }
+        }
+        return try await once(line)
+    }
+
+    private func once(_ line: String) async throws -> [Response] {
         tag += 1
         let id = "R\(tag)"
         return try await deadline { [self] in
@@ -118,7 +143,9 @@ final class IMAPConnection: @unchecked Sendable {
                     let status = r.text.dropFirst(id.count + 1)
                     guard status.uppercased().hasPrefix("OK") else {
                         let verb = line.words.prefix(2).joined(separator: " ")
-                        throw IMAPError(message: "The mail server said no to \(verb): \(status)", reconnect: false)
+                        throw IMAPError(
+                            message: "The mail server said no to \(verb): \(status)", reconnect: false,
+                            temporary: Self.fault.matches(String(status)) ? .fault : Self.busy.matches(String(status)) ? .busy : nil)
                     }
                     return out + [r]
                 } else {
@@ -198,19 +225,27 @@ final class IMAPConnection: @unchecked Sendable {
 public actor Mailbox {
     public typealias Token = @Sendable (_ email: String) async throws -> String
 
-    private let server: MailServer
+    nonisolated let server: MailServer
     private let user: String
     private let token: Token
     private var connection: IMAPConnection?
     private var opened: String?  // the EXAMINE or SELECT in effect
     private var tail: Task<Void, Never>?
+    private var patience: [Duration] = []
+    private var onWait: (@Sendable (Duration) -> Void)?
     static let fetchBatch = 25
-    static let deleteBatch = 50
 
     public init(server: MailServer, user: String, token: @escaping Token) {
         self.server = server
         self.user = user
         self.token = token
+    }
+
+    /// From now on, waits this long before each retry of a command the server
+    /// refused for now, calling `onWait` first.
+    func bePatient(_ delays: [Duration], onWait: @escaping @Sendable (Duration) -> Void) {
+        patience = delays
+        self.onWait = onWait
     }
 
     public func close() {
@@ -257,6 +292,8 @@ public actor Mailbox {
             connection = c
             opened = nil
         }
+        c.patience = patience
+        c.onWait = onWait
         if open.isEmpty {
             opened = nil  // the body opens a folder itself
         } else if opened != open {
@@ -296,11 +333,16 @@ public actor Mailbox {
                 }
                 return out
             }
-            do { return try await get(uids.joined(separator: ",")) } catch let e as IMAPError where !e.reconnect {
+            do { return try await get(uids.joined(separator: ",")) } catch let e as IMAPError where !e.reconnect && e.temporary != .busy {
                 var out: [String: Data] = [:]
+                var trouble: IMAPError?
                 for u in uids {
-                    do { out.merge(try await get(u)) { a, _ in a } } catch let e as IMAPError where !e.reconnect {}
+                    do { out.merge(try await get(u)) { a, _ in a } } catch let e as IMAPError where !e.reconnect {
+                        if e.temporary != nil { trouble = e }
+                    }
                 }
+                // One email the server can't read is left out; all of them means it's down
+                if out.isEmpty, let trouble { throw trouble }
                 return out
             }
         }

@@ -22,6 +22,8 @@ final class FakeIMAP: @unchecked Sendable {
     var password: String?  // sign in with this instead of a token
     var marksTrash = true
     var smtp: SMTPServer?
+    var trouble: [String: Int] = [:]  // refuse this many of a command as a temporary fault
+    var busy: [String: Int] = [:]  // the same, for sending too much
     var dropFetches = 0  // close the connection on this many FETCHes
     private var flagged: Set<Int> = []
     private var listener: NWListener!
@@ -48,8 +50,12 @@ final class FakeIMAP: @unchecked Sendable {
         }
     }
 
+    var moveBatch = 50  // what the app is told; `copyLimit` is what's enforced
+    var copyLimit = Int.max
     var mailbox: Mailbox {
-        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil, smtp: smtp), user: "me@example.com") { _ in "token" }
+        var server = MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil, smtp: smtp)
+        server.moveBatch = moveBatch
+        return Mailbox(server: server, user: "me@example.com") { _ in "token" }
     }
 
     func seen(_ prefix: String) -> [String] { lock.withLock { commands.filter { $0.contains(prefix) } } }
@@ -80,6 +86,14 @@ final class FakeIMAP: @unchecked Sendable {
         let (tag, rest) = (w[0], w.dropFirst().joined(separator: " "))
         commands.append(rest)
         let ok = "\(tag) OK done\r\n"
+        if let verb = trouble.first(where: { $0.value > 0 && rest.hasPrefix($0.key) })?.key {
+            trouble[verb]! -= 1
+            return "\(tag) NO [SERVERBUG] \(verb) Server error - Please try again later\r\n"
+        }
+        if let verb = busy.first(where: { $0.value > 0 && rest.hasPrefix($0.key) })?.key {
+            busy[verb]! -= 1
+            return "\(tag) NO [LIMIT] \(verb) Rate limit hit.\r\n"
+        }
         func uids(_ s: String) -> [Int] { s.components(separatedBy: ",").compactMap(Int.init) }
         if let password, rest.hasPrefix("AUTHENTICATE") {
             let good = "AUTHENTICATE PLAIN " + Data("\0me@example.com\0\(password)".utf8).base64EncodedString()
@@ -121,6 +135,7 @@ final class FakeIMAP: @unchecked Sendable {
         }
         if rest.hasPrefix("UID COPY") {
             if refuseCopy { return "\(tag) NO quota\r\n" }
+            if uids(w[3]).count > copyLimit { return "\(tag) NO [LIMIT] UID COPY Rate limit hit.\r\n" }
             return copy(uids(w[3]), tag)
         }
         if rest.hasPrefix("UID MOVE") {

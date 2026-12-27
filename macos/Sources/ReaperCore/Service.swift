@@ -78,6 +78,8 @@ public final class ReviewService {
     /// Small, so suggestions keep arriving and stopping loses little.
     @ObservationIgnored var chunk = 500
     /// Waits after a lost connection, the last one repeating.
+    /// A move the server refused for now is tried again after these.
+    @ObservationIgnored var moveDelays: [Duration] = [.seconds(30), .seconds(60), .seconds(120), .seconds(300)]
     @ObservationIgnored var retryDelays: [Duration] = [.seconds(60), .seconds(300), .seconds(900)]
     /// Emails a second lately, for time estimates.
     public private(set) var scanRate = 0.0
@@ -266,7 +268,8 @@ public final class ReviewService {
                     let delay = retryDelays[min(failures, retryDelays.count - 1)]
                     failures += 1
                     job?.progress = nil
-                    job?.message = "Can't reach the mail server. Trying again in \(delay.formatted(.units(allowed: [.minutes, .seconds], width: .wide)))."
+                    let trouble = (error as? IMAPError)?.temporary != nil ? "The mail server is having trouble" : "Can't reach the mail server"
+                    job?.message = "\(trouble). Trying again in \(delay.formatted(.units(allowed: [.minutes, .seconds], width: .wide)))."
                     await local?.unload()
                     do { try await Task.sleep(for: delay) } catch { break scanning }
                     job?.message = "Scanning"
@@ -280,9 +283,10 @@ public final class ReviewService {
         }
     }
 
-    /// Worth trying again later: the connection failed, not the request.
+    /// Worth trying again later: the connection or the server failed, not the request.
     private static func isPassing(_ error: Error) -> Bool {
-        error is URLError || (error as? IMAPError)?.reconnect == true
+        if let e = error as? IMAPError { return e.reconnect || e.temporary != nil }
+        return error is URLError
     }
 
     // MARK: dry run

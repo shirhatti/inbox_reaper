@@ -69,7 +69,13 @@ public enum Provider: String, Codable, Sendable {
                 smtp: SMTPServer(host: "smtp-mail.outlook.com", port: 587, security: .startTLS))
         // imap.aol.com shows only 10,000 emails per folder; this one is for reading them all
         case .aol: 
-            MailServer(host: "export.imap.aol.com", password: true, smtp: SMTPServer(host: "smtp.aol.com"))
+            {
+                var s = MailServer(host: "export.imap.aol.com", password: true, smtp: SMTPServer(host: "smtp.aol.com"))
+                // AOL publishes no limit. It refused copies of 33 or more, seconds apart from taking 15.
+                s.moveBatch = 10
+                s.moveGap = .seconds(1)
+                return s
+            }()
         }
     }
 

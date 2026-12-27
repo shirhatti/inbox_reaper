@@ -29,6 +29,9 @@ public enum AIModel {
     /// The on-device model's name in reports.
     public static let local = "local"
     public static let claude = "claude-sonnet-5-5"
+    /// How sure the on-device model must be to suggest a delete: a wrong one
+    /// costs far more than one missed.
+    static let localBar = 0.9
 }
 
 public struct Config: Codable, Sendable {

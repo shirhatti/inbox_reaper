@@ -924,13 +924,77 @@ private let mail: [Int: String] = [
         #expect(AILabel.examples(url, excluding: []).count == 1)
     }
 
-    @Test func onlyClaudeReadsTheBody() {
-        let e = Email(uid: "1", raw: Data(message("Weekend offer", body: "zebra crossing").utf8))
+    @Test func onDeviceModelReadsOnlyTheStartOfTheBody() {
+        let e = Email(uid: "1", raw: Data(message("Weekend offer", body: "zebra " + String(repeating: "word ", count: 60) + "giraffe").utf8))
         func prompt(local: Bool) -> String {
             Prompts.messages(e, signals: "has an unsubscribe link", owner: "", local: local).map(\.content).joined()
         }
-        #expect(prompt(local: false).contains("zebra") && !prompt(local: true).contains("zebra"))
-        #expect(prompt(local: true).contains("Weekend offer") && prompt(local: true).contains("has an unsubscribe link"))
+        #expect(prompt(local: false).contains("giraffe") && !prompt(local: true).contains("giraffe"))
+        for part in ["Weekend offer", "zebra", "has an unsubscribe link"] { #expect(prompt(local: true).contains(part)) }
+    }
+
+    @Test func onDeviceDeletesNeedToBeSurer() async throws {
+        struct Says: LocalClassifier {
+            var confidence: Double
+            func classify(_ messages: [ReaperCore.ChatMessage], model: String) async throws -> Verdict {
+                Verdict(delete: true, confidence: confidence)
+            }
+            func unload() async {}
+        }
+        for (confidence, wanted) in [(0.85, Decision.keep), (0.95, .delete)] {
+            let ai = try #require(AIDecider(config: Config(email: ""), cache: nil, claude: nil, local: Says(confidence: confidence)))
+            #expect(try await ai.decide(Email(uid: "1", raw: Data(message("Sale").utf8)), signals: "").decision == wanted)
+        }
+        #expect(AILabel.question(for: AIModel.local) != AILabel.question && AILabel.question(for: AIModel.claude) == AILabel.question)
+    }
+
+    @Test func accountChangesArentExpiredCodes() {
+        func check(_ subject: String) -> Decision? {
+            Expiry.check(Email(uid: "1", raw: Data(message(subject, body: "Your confirmation code: 482913").utf8)), now: Date())?.decision
+        }
+        #expect(check("Your code") == .delete && check("Reset your password") == .delete)
+        for s in ["Your Change-of-Address Confirmation", "Your Password was Changed", "Your username has been updated"] { #expect(check(s) == nil) }
+    }
+
+    @Test func movesWaitWhenTheServerIsBusy() async throws {
+        for verb in ["UID SEARCH", "UID COPY", "UID STORE", "UID EXPUNGE"] {
+            let server = try await FakeIMAP(mail)
+            let s = try service(server)
+            s.moveDelays = [.milliseconds(5), .milliseconds(5)]
+            try await scan(s)
+            server.busy = [verb: 2]
+            try s.decide(shop, .suggested)
+            while s.moving != nil || !s.ops.isEmpty || s.mover != nil { try await Task.sleep(for: .milliseconds(5)) }
+            // Each refused command went out again alone, so nothing was copied twice
+            #expect(s.lastAction?.error == nil && server.inbox.count == 2 && server.trash.count == 4)
+            #expect(server.busy[verb] == 0)
+        }
+    }
+
+    @Test func movesStayWithinWhatTheServerTakesAtOnce() async throws {
+        #expect(Provider.aol.server.moveBatch <= 15 && Provider.gmail.server.moveBatch == 50)
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...25).map { ($0, message("Your verification code")) }))
+        (server.moveBatch, server.copyLimit) = (10, 15)
+        let s = try service(server)
+        s.moveDelays = []
+        try await scan(s, 25)
+        try s.decide(shop, .suggested)
+        while s.moving != nil || !s.ops.isEmpty || s.mover != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(server.inbox.isEmpty && server.trash.count == 25 && server.seen("UID COPY").count == 3)
+        // And back again
+        try s.undo(try #require(s.lastAction?.id))
+        while s.moving != nil || !s.ops.isEmpty || s.mover != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(server.inbox.count == 25)
+    }
+
+    @Test func scanWaitsOutTemporaryServerFaults() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        s.retryDelays = [.milliseconds(10)]
+        server.trouble = ["UID SEARCH": 2, "UID FETCH": 8]  // a whole batch, then each email in it
+        try s.startScanning()
+        await s.wait()
+        #expect(s.job?.failed == false && s.unscanned == 0 && s.scanned == 6)
     }
 
     @Test func samplesRecentEmailsReadOnly() async throws {

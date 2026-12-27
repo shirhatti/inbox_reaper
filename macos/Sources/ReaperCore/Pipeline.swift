@@ -70,7 +70,7 @@ struct Pipeline: Sendable {
         if let aiLabels, d.reason == .aiClassified, d.confidence > 0 {
             let row = AILabel(
                 uid: e.uid, label: d.decision, confidence: d.confidence, model: d.aiModel,
-                question: AILabel.question, recorded_at: Stamp.format(Date(), zone: "+00:00"), features: features,
+                question: AILabel.question(for: d.aiModel), recorded_at: Stamp.format(Date(), zone: "+00:00"), features: features,
                 sender: Filters.senderDomain(e.sender), weight: quick == nil ? nil : Double(FastPath.audit),
                 vetoed: FastPath.needsAI(subject: e.subject, features) ? true : nil)
             labelLock.withLock { try? JSON.append(row, to: aiLabels) }  // a by-product: never stops a run
