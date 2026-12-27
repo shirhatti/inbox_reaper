@@ -18,6 +18,11 @@ struct InboxReaperApp: App {
         .defaultSize(width: 1180, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandMenu("Go") {
+                ForEach(Array(Page.allCases.enumerated()), id: \.element) { i, p in
+                    Button(p.rawValue) { app.show(p) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")))
+                }
+            }
         }
         Settings { SettingsView().environment(app) }
     }
@@ -34,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = "Inbox Reaper is still working"
         alert.informativeText =
-            "Emails are being moved. If you quit now, the rest wait in the app until you continue."
+            "Emails are still on their way to Trash. If you quit now, the rest wait in the app until you continue."
         alert.addButton(withTitle: "Keep Working")
         alert.addButton(withTitle: "Quit")
         return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
@@ -47,6 +52,9 @@ final class AppModel {
     private(set) var service: ReviewService?
     private(set) var openError: String?
     var modelDownload: Double?
+    private(set) var page = Page.home
+    /// What the Senders page was asked to show.
+    private(set) var focus = SendersView.Focus()
     var error: String?
     /// The Outlook code to type in the browser while a sign-in waits.
     var deviceCode: DeviceCode?
@@ -76,7 +84,7 @@ final class AppModel {
         }
     }
 
-    var isMoving: Bool { services.values.contains { $0.moving != nil } }
+    var isMoving: Bool { services.values.contains { $0.moving != nil || $0.isCooling } }
     var isWorking: Bool { isMoving || services.values.contains(where: \.isBusy) }
 
     private func open() {
@@ -107,6 +115,11 @@ final class AppModel {
     private func checkForNewMail() {
         guard !isWorking, let service else { return }
         service.resumeScanning()
+    }
+
+    func show(_ p: Page, _ f: SendersView.Focus = .init()) {
+        focus = f
+        page = p
     }
 
     func attempt(_ work: () throws -> Void) {
@@ -150,29 +163,27 @@ final class AppModel {
 }
 
 enum Page: String, CaseIterable, Identifiable {
+    case home = "Home"
     case senders = "Senders"
     case decided = "Decided"
     case unsubscribe = "Unsubscribe"
-    case incoming = "Incoming"
     var id: String { rawValue }
     var icon: String {
         switch self {
+        case .home: "chart.xyaxis.line"
         case .senders: "person.2"
         case .decided: "clock.arrow.circlepath"
         case .unsubscribe: "envelope.badge.shield.half.filled"
-        case .incoming: "chart.xyaxis.line"
         }
     }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
-    @State private var page: Page? = .senders
-
     var body: some View {
         @Bindable var app = app
         NavigationSplitView {
-            List(Page.allCases, selection: $page) { p in
+            List(Page.allCases, selection: .init(get: { app.page }, set: { if let p = $0 { app.show(p) } })) { p in
                 Label(p.rawValue, systemImage: p.icon).tag(p)
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 220)
@@ -188,11 +199,11 @@ struct RootView: View {
         } detail: {
             if let service = app.service {
                 Group {
-                    switch page ?? .senders {
-                    case .senders: SendersView(service: service)
+                    switch app.page {
+                    case .home: HomeView(service: service)
+                    case .senders: SendersView(service: service, focus: app.focus).id(app.focus)
                     case .decided: DecidedView(service: service)
                     case .unsubscribe: UnsubscribeView(service: service)
-                    case .incoming: IncomingView(service: service)
                     }
                 }
                 .navigationSubtitle(service.email)

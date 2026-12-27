@@ -26,8 +26,18 @@ You decide by sender, over everything scanned so far. Decisions are kept in
 Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
 confirms each delete until an undo has worked once on the account.
 
-Incoming charts how many emails arrive a day, how many are left after your deletes
-(both as 7-day averages), and the rate before and since the app began unsubscribing.
+Home charts how many emails arrive a day and how many reach the inbox (7-day averages),
+over a short list of tasks: stop mail you already decided on, decide the ten loudest
+senders, clear old clutter, and free up storage. Sizes come from standard IMAP
+(`RFC822.SIZE`, and `QUOTA` where the server has it). Space is only freed once Trash is
+emptied.
+
+Everything works from the keyboard; each page lists its keys at the bottom. D accepts a
+sender's suggestions without asking. Deletes start 30 seconds after your last decision,
+so Undo (⌘Z) before then costs nothing and the mail server isn't touched. Bigger deletes
+ask first (Return for yes, Escape for no) until Undo has brought emails back once on the
+account. Automatic deleting
+and unsubscribing are switched in Settings, under Cleanup.
 
 Senders that only take unsubscribe emails get one over SMTP, with the account's own
 sign-in, when you click Send Email: one recipient, and the subject and text from their
@@ -39,16 +49,16 @@ Senders are listed by how much future mail deciding them is likely to stop, from
 often they've written lately. Those silent for over a year are set aside in one
 group, and the app doesn't unsubscribe from them.
 
-With Always Do This on, new mail from senders you chose to delete goes to Trash by
+With Always Do This on (or the switch in Settings), new mail from senders you chose to delete goes to Trash by
 itself; the app looks for new mail every half hour while it's open. What Undo brings
 back stays. Old notices gathers delivery updates, statement notices and calendar
 reminders over 30 days old, to delete together.
 
-Deleting a sender's emails also unsubscribes you, 10 seconds later, when the newest
+Deleting a sender's emails also unsubscribes you, once they've moved, when the newest
 deleted email has a one-click link (RFC 8058): a fixed POST to that https link, with no
 cookies or redirects. Senders that also send mail worth keeping, and possible debt, safety
 or government notices, are left to you. Results are kept in `unsubscribed.jsonl` and shown
-under Unsubscribe, where it can be turned off. Undoing a delete later doesn't resubscribe you.
+under Unsubscribe. Settings turns it off. Undoing a delete later doesn't resubscribe you.
 
 With the on-device model, or none, the app scans by itself in batches of 500 until the
 INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With

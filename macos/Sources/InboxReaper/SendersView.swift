@@ -12,15 +12,18 @@ struct SendersView: View {
         var id: String { rawValue }
     }
 
-    /// A delete that waits for a yes, until Undo has proved itself.
-    struct Pending {
-        var title: String
-        var run: () -> Void
-    }
-
     static let oneOffs = "one-offs"
     static let notices = "notices"
     static let stopped = "stopped"
+    static let biggest = "biggest"
+
+    /// What a task on the Home page asked for.
+    struct Focus: Hashable {
+        /// Only these senders.
+        var senders: [String]?
+        var pile: String?
+    }
+    var focus = Focus()
 
     @State private var scope = Scope.suggested
     @State private var search = ""
@@ -28,8 +31,8 @@ struct SendersView: View {
     /// Emails you ticked or unticked yourself.
     @State private var ticks: [String: Bool] = [:]
     @State private var reading: ReviewItem?
+    @FocusState private var emailsFocused: Bool
     @State private var pending: Pending?
-    @State private var asking = false
     @FocusState private var searching: Bool
     @FocusState private var listFocused: Bool
 
@@ -40,21 +43,42 @@ struct SendersView: View {
             list(senders, oneOffs).frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             VStack(spacing: 0) { detail(senders, oneOffs) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .focused($emailsFocused)
+                .onKeyPress(.leftArrow) {
+                    listFocused = true
+                    return .handled
+                }
         }
+        // Here rather than on the list, so they work from the emails too
+        .onKeyPress("d") { press(.suggested) }
+        .onKeyPress("e") { press(.everything) }
+        .onKeyPress("k") { press(.keep) }
+        .onKeyPress(.escape) {
+            guard focus != Focus() else { return .ignored }
+            app.show(.home)
+            return .handled
+        }
+        .background { Button("Find") { searching = true }.keyboardShortcut("f").hidden() }
         // Insets, so the bars keep their place however long the lists are
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 JobBanner(service: service)
                 status
-                if !service.board.waiting.isEmpty || service.deletesByItself { waiting }
+                if focus.senders == nil, !service.board.waiting.isEmpty { waiting }
                 Divider()
             }
             .background(.background)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            UndoBar(service: service, shortcut: !searching).background(.background)
+            VStack(spacing: 0) {
+                KeyHints("D Delete suggested", "E Delete all", "K Always keep", "Space Read", "→ Emails", "X Tick", "⌘Z Undo", focus == Focus() ? "⌘F Find" : "Esc Home")
+                UndoBar(service: service, shortcut: !searching)
+            }
+            .background(.background)
         }
-        .navigationTitle("Senders")
+        .confirming($pending)
+        .navigationTitle(focus.senders == nil ? "Senders" : "Loudest Senders")
+        .onChange(of: senders.isEmpty) { if focus.senders != nil, senders.isEmpty { app.show(.home) } }
         .searchable(text: $search, prompt: "Sender or subject")
         .searchFocused($searching)
         .toolbar {
@@ -62,13 +86,8 @@ struct SendersView: View {
                 .pickerStyle(.segmented)
         }
         .sheet(item: $reading) { ReadView(service: service, item: $0) }
-        .confirmationDialog(pending?.title ?? "", isPresented: $asking, presenting: pending) { p in
-            Button("Move to Trash", role: .destructive) { p.run() }
-        } message: { _ in
-            Text("Undo hasn't been used on this account yet, so the app asks first. Once Undo has worked, it stops asking.")
-        }
         .onAppear {
-            selection = selection ?? senders.first?.id
+            selection = selection ?? focus.pile ?? senders.first?.id
             listFocused = true
         }
     }
@@ -80,15 +99,19 @@ struct SendersView: View {
     }
 
     private var senders: [SenderGroup] {
-        service.board.senders.filter { g in
+        if let only = focus.senders { return service.board.senders.filter { only.contains($0.address) } }
+        return service.board.senders.filter { g in
             (scope == .all || !g.stopped && g.suggested.count > 1) && (search.isEmpty || g.items.contains(where: matches))
         }
     }
 
-    private var oneOffs: [ReviewItem] { scope == .all ? [] : service.board.oneOffs.filter(matches) }
+    /// The piles are hidden while a task or the full list is shown.
+    private var plain: Bool { scope == .suggested && focus.senders == nil }
+    private var biggest: [ReviewItem] { plain ? service.board.biggest.filter(matches) : [] }
+    private var oneOffs: [ReviewItem] { !plain ? [] : service.board.oneOffs.filter(matches) }
 
-    private var notices: [ReviewItem] { scope == .all ? [] : service.board.notices.filter(matches) }
-    private var stopped: [ReviewItem] { scope == .all ? [] : service.board.stopped.filter(matches) }
+    private var notices: [ReviewItem] { !plain ? [] : service.board.notices.filter(matches) }
+    private var stopped: [ReviewItem] { !plain ? [] : service.board.stopped.filter(matches) }
     private func tickedNotices(_ items: [ReviewItem]) -> Set<String> { Set(items.map(\.id).filter { ticks[$0] ?? true }) }
 
     private func ticked(_ g: SenderGroup) -> Set<String> {
@@ -104,15 +127,14 @@ struct SendersView: View {
 
     private func confirm(_ count: Int, _ run: @escaping () -> Void) {
         guard count > 0, !service.undoWorks else { return run() }
-        pending = Pending(title: "Move \(count.formatted()) email\(count == 1 ? "" : "s") to Trash?", run: run)
-        asking = true
+        pending = Pending(count, run)
     }
 
     private func decide(_ g: SenderGroup, _ choice: Choice) {
         let picked = ticked(g)
         if choice == .suggested, picked.isEmpty { return NSSound.beep() }
-        let count = choice == .keep ? 0 : choice == .everything ? g.items.count : picked.count
-        confirm(count) {
+        // Accepting suggestions is one key: it can be undone before anything moves
+        confirm(choice == .everything ? g.items.count : 0) {
             advance(from: g.id)
             app.attempt { try service.decide(g.address, choice, picked: choice == .suggested ? picked : nil) }
         }
@@ -121,13 +143,23 @@ struct SendersView: View {
     private func decideOneOffs(_ items: [ReviewItem]) {
         let picked = tickedOneOffs(items)
         confirm(picked.count) {
+            advance(from: Self.oneOffs)
             app.attempt { try service.decideOneOffs(shown: items, picked: picked) }
         }
+    }
+
+    private var tickedBiggest: Set<String> { Set(biggest.map(\.id).filter { ticks[$0] ?? false }) }
+
+    private func deleteBiggest() {
+        let picked = tickedBiggest
+        if picked.isEmpty { return NSSound.beep() }
+        confirm(picked.count) { app.attempt { try service.deleteBiggest(picked) } }
     }
 
     private func decideStopped(_ items: [ReviewItem]) {
         let picked = tickedOneOffs(items)
         confirm(picked.count) {
+            advance(from: Self.stopped)
             app.attempt { try service.decideStopped(shown: items, picked: picked) }
         }
     }
@@ -135,6 +167,7 @@ struct SendersView: View {
     private func decideNotices(_ items: [ReviewItem]) {
         let picked = tickedNotices(items)
         confirm(picked.count) {
+            advance(from: Self.notices)
             app.attempt { try service.decideNotices(shown: items, picked: picked) }
         }
     }
@@ -142,14 +175,25 @@ struct SendersView: View {
     /// Selects the row after this one, which is about to leave the list.
     private func advance(from id: String) {
         let ids = senders.map(\.id) + (oneOffs.isEmpty ? [] : [Self.oneOffs]) + (stopped.isEmpty ? [] : [Self.stopped])
-            + (notices.isEmpty ? [] : [Self.notices])
+            + (notices.isEmpty ? [] : [Self.notices]) + (biggest.isEmpty ? [] : [Self.biggest])
         guard let i = ids.firstIndex(of: id) else { return }
         selection = i + 1 < ids.count ? ids[i + 1] : i > 0 ? ids[i - 1] : nil
     }
 
     private func press(_ choice: Choice) -> KeyPress.Result {
-        guard let g = senders.first(where: { $0.id == selection }) else { return .ignored }
-        decide(g, choice)
+        if let g = senders.first(where: { $0.id == selection }) {
+            decide(g, choice)
+            return .handled
+        }
+        // A pile only has one thing to do: delete what's ticked
+        guard choice == .suggested else { return .ignored }
+        switch selection {
+        case Self.oneOffs where !oneOffs.isEmpty: decideOneOffs(oneOffs)
+        case Self.stopped where !stopped.isEmpty: decideStopped(stopped)
+        case Self.notices where !notices.isEmpty: decideNotices(notices)
+        case Self.biggest where !biggest.isEmpty: deleteBiggest()
+        default: return .ignored
+        }
         return .handled
     }
 
@@ -187,6 +231,7 @@ struct SendersView: View {
 
     /// What the next few decisions are worth, as nobody wants to decide them all.
     private var headline: String {
+        if let only = focus.senders { return "\(senders.count.formatted()) of \(only.count.formatted()) left to decide" }
         let active = service.board.senders.filter { !$0.stopped && $0.suggested.count > 1 }
         let total = active.reduce(0) { $0 + $1.perMonth }
         guard !active.isEmpty else { return service.board.suggestions == 0 ? "Nothing to decide" : "Only one-off emails left to decide" }
@@ -215,19 +260,13 @@ struct SendersView: View {
 
     private var waiting: some View {
         let n = service.board.waiting.count
-        let auto = service.deletesByItself
         return Notice(
             icon: "arrow.uturn.right.circle",
-            text: n == 0 ? "New mail from senders you chose to delete goes to Trash by itself"
-                : "\(n.formatted()) more email\(n == 1 ? "" : "s") from senders you already chose to delete"
+            text: "\(n.formatted()) more email\(n == 1 ? "" : "s") from senders you already chose to delete"
         ) {
-            if n > 0 {
-                Button("Move to Trash") { confirm(n) { app.attempt { try service.applyEarlierDecisions() } } }
-                    .disabled(service.moving != nil)
-            }
-            if auto {
-                Button("Turn Off") { service.deletesByItself = false }
-            } else {
+            Button("Move to Trash") { confirm(n) { app.attempt { try service.applyEarlierDecisions() } } }
+                .disabled(service.moving != nil)
+            if !service.deletesByItself {
                 Button("Always Do This") { confirm(n) { service.deletesByItself = true } }
                     .buttonStyle(.borderedProminent)
                     .disabled(service.moving != nil)
@@ -253,19 +292,23 @@ struct SendersView: View {
                     note: "Delivery updates, statement notices and calendar reminders over 30 days old"
                 ).tag(Self.notices)
             }
+            if !biggest.isEmpty {
+                GroupRow(count: biggest.count, title: "Biggest emails", note: "\(service.size(biggest).formatted(.byteCount(style: .file))) in all, to pick from").tag(Self.biggest)
+            }
         }
         .listStyle(.inset)
         .focused($listFocused)
         .overlay {
-            if senders.isEmpty, oneOffs.isEmpty, notices.isEmpty, stopped.isEmpty {
+            if senders.isEmpty, oneOffs.isEmpty, notices.isEmpty, stopped.isEmpty, biggest.isEmpty {
                 ContentUnavailableView(
                     search.isEmpty ? "All caught up" : "No matches", systemImage: search.isEmpty ? "checkmark.circle" : "magnifyingglass",
                     description: Text(search.isEmpty ? (service.unscanned == 0 ? "Every sender is decided." : service.isBusy ? "More suggestions appear as emails are scanned." : "Scan more emails to continue.") : "No sender or subject matches."))
             }
         }
-        .onKeyPress("d") { press(.suggested) }
-        .onKeyPress("e") { press(.everything) }
-        .onKeyPress("k") { press(.keep) }
+        .onKeyPress(.rightArrow) {
+            emailsFocused = true
+            return .handled
+        }
         .onKeyPress(.space) {
             guard let g = senders.first(where: { $0.id == selection }) else { return .ignored }
             reading = g.items.first { g.suggested.contains($0.id) } ?? g.items.first
@@ -285,6 +328,20 @@ struct SendersView: View {
                 }
                 Divider()
                 EmailList(suggested: oneOffs, ticked: picked, showSender: true, tick: { ticks[$0] = $1 }, read: { reading = $0 })
+            }
+        } else if selection == Self.biggest, !biggest.isEmpty {
+            let items = biggest
+            let picked = tickedBiggest
+            let size = service.size(items.filter { picked.contains($0.id) })
+            VStack(spacing: 0) {
+                header("Biggest emails", "Tick what you don't need. Emails with PDF or Word attachments are never deleted, so they aren't listed.") {
+                    Button("Delete \(picked.count.formatted()) Ticked\(size > 0 ? " (\(size.formatted(.byteCount(style: .file))))" : "")", role: .destructive) {
+                        deleteBiggest()
+                    }
+                    .buttonStyle(.borderedProminent).tint(.red).disabled(picked.isEmpty)
+                }
+                Divider()
+                EmailList(suggested: items, ticked: picked, showSender: true, size: { service.size($0) }, tick: { ticks[$0] = $1 }, read: { reading = $0 })
             }
         } else if selection == Self.stopped, !stopped.isEmpty {
             let items = stopped
@@ -410,6 +467,7 @@ struct EmailList: View {
     var others: [ReviewItem] = []
     let ticked: Set<String>
     let showSender: Bool
+    var size: (ReviewItem) -> Int? = { _ in nil }
     let tick: (String, Bool) -> Void
     let read: (ReviewItem) -> Void
     @State private var selection: String?
@@ -424,6 +482,12 @@ struct EmailList: View {
             }
         }
         .listStyle(.inset)
+        .onAppear { selection = selection ?? (suggested + others).first?.id }
+        .onKeyPress("x") {
+            guard let id = selection else { return .ignored }
+            tick(id, !ticked.contains(id))
+            return .handled
+        }
         .onKeyPress(.space) {
             guard let i = (suggested + others).first(where: { $0.id == selection }) else { return .ignored }
             read(i)
@@ -444,6 +508,7 @@ struct EmailList: View {
                 }
             }
             Spacer()
+            if let n = size(i) { Text(n.formatted(.byteCount(style: .file))).font(.callout.weight(.medium)).monospacedDigit() }
             Text(i.row.date, format: .dateTime.year().month().day()).font(.caption).foregroundStyle(.secondary).monospacedDigit()
             Button("Read", systemImage: "eye") { read(i) }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("Read this email (Space)")
@@ -526,7 +591,13 @@ struct UndoBar: View {
                     if let e = a.error {
                         Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).lineLimit(2)
                     } else {
-                        Text("\(a.name): \(a.summary)" + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).lineLimit(1)
+                        let n = service.queued(a.id)
+                        if n > 0, let until = service.coolUntil, until > .now {
+                            Text("\(a.name): \(n.formatted()) email\(n == 1 ? "" : "s") to Trash in \(Text(timerInterval: .now...until, countsDown: true))")
+                                .monospacedDigit().lineLimit(1)
+                        } else {
+                            Text("\(a.name): \(a.summary)" + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).lineLimit(1)
+                        }
                     }
                 }
                 Spacer()
@@ -548,13 +619,16 @@ struct UndoBar: View {
 struct DecidedView: View {
     @Environment(AppModel.self) private var app
     let service: ReviewService
+    @State private var selection: Int?
+    @FocusState private var focused: Bool
 
     var body: some View {
-        List(service.actions.reversed()) { a in
+        List(service.actions.reversed(), selection: $selection) { a in
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(a.name).fontWeight(.medium).lineLimit(1)
-                    Text(a.summary + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).font(.callout).foregroundStyle(.secondary)
+                    let n = service.queued(a.id)
+                    Text(n > 0 ? "\(n.formatted()) waiting to move to Trash" : a.summary + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).font(.callout).foregroundStyle(.secondary)
                     if let e = a.error { Text(e).font(.callout).foregroundStyle(.red) }
                 }
                 Spacer()
@@ -572,7 +646,63 @@ struct DecidedView: View {
                 ContentUnavailableView("Nothing decided yet", systemImage: "clock.arrow.circlepath", description: Text("Senders you delete or keep appear here, and you can undo each one."))
             }
         }
+        .focused($focused)
+        .onAppear {
+            selection = selection ?? service.actions.last?.id
+            focused = true
+        }
+        .onKeyPress("u") {
+            guard let id = selection, service.actions.contains(where: { $0.id == id && !$0.undone }) else { return .ignored }
+            app.attempt { try service.undo(id) }
+            return .handled
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { KeyHints("↑↓ Choose", "U Undo").background(.background) }
         .navigationTitle("Decided")
+    }
+}
+
+/// A delete that waits for a yes, until Undo has proved itself.
+struct Pending {
+    let title: String
+    let run: () -> Void
+    init(_ count: Int, _ run: @escaping () -> Void) {
+        title = "Move \(count.formatted()) email\(count == 1 ? "" : "s") to Trash?"
+        self.run = run
+    }
+}
+
+extension View {
+    /// Asks before a delete. Return says yes, Escape says no.
+    func confirming(_ pending: Binding<Pending?>) -> some View {
+        alert(
+            pending.wrappedValue?.title ?? "", isPresented: .init(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }),
+            presenting: pending.wrappedValue
+        ) { p in
+            Button("Move to Trash") { p.run() }.keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Undo hasn't been used on this account yet, so the app asks first. Once Undo has worked, it stops asking.")
+        }
+    }
+}
+
+/// The keys that work here, so nobody has to find them.
+struct KeyHints: View {
+    let hints: [String]
+    init(_ hints: String...) { self.hints = hints }
+    var body: some View {
+        HStack(spacing: 16) {
+            ForEach(hints, id: \.self) { h in
+                let parts = h.split(separator: " ", maxSplits: 1).map(String.init)
+                Text("\(Text(parts[0]).fontWeight(.semibold)) \(parts.count > 1 ? parts[1] : "")")
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityHidden(true)
     }
 }
 

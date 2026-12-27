@@ -305,6 +305,33 @@ public actor Mailbox {
         }
     }
 
+    private static let size = Rx(#"\bRFC822\.SIZE (\d+)"#, ignoreCase: true)
+    private static let quota = Rx(#"^\* QUOTA .*\bSTORAGE (\d+) (\d+)"#, ignoreCase: true)
+
+    /// Bytes of every INBOX email by UID. Standard IMAP; reads no message.
+    func sizes() async throws -> [String: Int] {
+        try await exclusive("EXAMINE") { c in
+            var out: [String: Int] = [:]
+            for r in try await c.command("UID FETCH 1:* (UID RFC822.SIZE)") {
+                if let uid = Self.uid.groups(r.text)?[1], let n = Self.size.groups(r.text).flatMap({ Int($0[1]) }) { out[uid] = n }
+            }
+            return out
+        }
+    }
+
+    /// The account's storage in bytes, or nil if the server doesn't offer the
+    /// standard QUOTA extension (RFC 9208).
+    func quota() async throws -> (used: Int, limit: Int)? {
+        try await exclusive("EXAMINE") { c in
+            guard c.capabilities.contains("QUOTA") else { return nil }
+            for r in try await c.command("GETQUOTAROOT INBOX") {
+                // In units of 1,024 bytes
+                if let g = Self.quota.groups(r.text), let used = Int(g[1]), let limit = Int(g[2]), limit > 0 { return (used * 1024, limit * 1024) }
+            }
+            return nil
+        }
+    }
+
     private static let listed = Rx(#"^\* LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.+)$"#, ignoreCase: true)
 
     private static let copied = Rx(#"COPYUID (\d+) ([\d:,]+) ([\d:,]+)"#)

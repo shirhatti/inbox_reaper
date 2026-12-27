@@ -8,6 +8,9 @@ struct UnsubscribeView: View {
     /// Waiting for permission to email this sender.
     @State private var asking: UnsubscribeSender?
     @State private var remember = false
+    @State private var selection: String?
+    @FocusState private var focused: Bool
+    @Environment(\.openURL) private var openURL
     /// Titles of the closed sections, one a line.
     @AppStorage("unsubscribeCollapsed") private var collapsed = ""
 
@@ -42,20 +45,9 @@ struct UnsubscribeView: View {
     }
 
     var body: some View {
-        @Bindable var service = service
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Unsubscribe automatically when I delete a sender's emails", isOn: $service.unsubscribesByItself)
-                Text("Undo within 10 seconds of the delete to stay subscribed. After that, Undo only brings the emails back.")
-                    .font(.callout).foregroundStyle(.secondary)
-                Toggle("Send unsubscribe emails without asking me first", isOn: $service.sendsWithoutAsking)
-                    .help("Addresses that may belong to a person always ask")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            Divider()
             // Headings are rows: a pinned one can go stale, and name the wrong result
-            List {
+            List(selection: $selection) {
                 ForEach(groups) { g in
                     HStack {
                         Button { withAnimation { toggle(g) } } label: {
@@ -77,9 +69,18 @@ struct UnsubscribeView: View {
                         }
                     }
                     .padding(.top, 10)
-                    if isOpen(g) { ForEach(g.senders) { row($0) } }
+                    .tag(Self.heading + g.title)
+                    if isOpen(g) { ForEach(g.senders) { row($0).tag($0.address) } }
                 }
             }
+            .focused($focused)
+            .onAppear { focused = true }
+            .onKeyPress(.return) { onHeading { _ in true } == .handled ? .handled : onSelected(act) }
+            .onKeyPress(.rightArrow) { onHeading { !isOpen($0) } }
+            .onKeyPress(.leftArrow) { onHeading(isOpen) }
+            .onKeyPress("u") { onSelected(act) }
+            .onKeyPress("m") { onSelected { if ![.done, .emailed, .sending].contains($0.state) { service.markUnsubscribed($0) } } }
+            KeyHints("↑↓ Choose", "←→ Close or open a section", "U Unsubscribe or open", "M Mark as unsubscribed")
             .overlay {
                 if senders.isEmpty {
                     ContentUnavailableView("No senders yet", systemImage: "envelope", description: Text("Senders of emails you delete appear here."))
@@ -96,11 +97,45 @@ struct UnsubscribeView: View {
                 if remember { service.sendsWithoutAsking = true }
                 service.sendUnsubscribeEmail(s)
             }
+            .keyboardShortcut(.defaultAction)
             Button("Cancel", role: .cancel) {}
         } message: { s in
             Text("This sends an email from \(service.email) to \(s.email?.shortTo ?? s.address), asking to unsubscribe. \(service.mayReachAPerson(s) ? "This may be a real person's inbox, not an automatic unsubscribe address. " : "")The wording comes from \(s.name)'s own unsubscribe link.\n\nSubject: \((s.email?.subject ?? "").prefix(80))")
         }
         .dialogSuppressionToggle("Don't ask again for this account", isSuppressed: $remember)
+    }
+
+    private func email(_ s: UnsubscribeSender) {
+        remember = false
+        Task { if await service.startUnsubscribeEmail(s) { asking = s } }
+    }
+
+    private static let heading = "heading "
+
+    /// Opens or closes the chosen section, if it should change.
+    private func onHeading(_ changes: (Group) -> Bool) -> KeyPress.Result {
+        guard let g = groups.first(where: { Self.heading + $0.title == selection }) else { return .ignored }
+        if changes(g) { withAnimation { toggle(g) } }
+        return .handled
+    }
+
+    private func onSelected(_ run: (UnsubscribeSender) -> Void) -> KeyPress.Result {
+        let rows = groups.filter(isOpen).flatMap(\.senders)
+        guard let i = rows.firstIndex(where: { $0.address == selection }) else { return .ignored }
+        run(rows[i])
+        // It's about to change section: stay at this place in the list
+        selection = i + 1 < rows.count ? rows[i + 1].address : i > 0 ? rows[i - 1].address : nil
+        return .handled
+    }
+
+    /// What the row's first button does.
+    private func act(_ s: UnsubscribeSender) {
+        switch s.state {
+        case .sending, .done, .emailed: break
+        case .ready, .held: service.unsubscribe([s])
+        case .failed where s.canSend: service.unsubscribe([s])
+        case .failed, .manual: if let url = s.page { openURL(url) } else if s.email != nil { email(s) }
+        }
     }
 
     private func row(_ s: UnsubscribeSender) -> some View {
@@ -152,10 +187,7 @@ struct UnsubscribeView: View {
         if let url = s.page {
             Link("Open Page", destination: url).help(url.absoluteString)
         } else if let mail = s.email {
-            Button("Send Email") {
-                remember = false
-                Task { if await service.startUnsubscribeEmail(s) { asking = s } }
-            }
+            Button("Send Email") { email(s) }
             .help("Sends an unsubscribe email to \(mail.shortTo)")
         }
     }
@@ -165,6 +197,7 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             Tab("Accounts", systemImage: "person.crop.circle") { AccountSettings() }
+            Tab("Cleanup", systemImage: "trash") { CleanupSettings() }
             Tab("AI", systemImage: "sparkles") { AISettings() }
             Tab("Always Keep", systemImage: "hand.raised") { KeepSettings() }
         }
@@ -274,6 +307,45 @@ struct AISettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct CleanupSettings: View {
+    @Environment(AppModel.self) private var app
+    @State private var pending: Pending?
+
+    /// Turning it on moves the waiting emails, so it asks like any other delete.
+    private func automatic(_ service: ReviewService) -> Binding<Bool> {
+        .init(get: { service.deletesByItself }) { on in
+            let n = service.dashboard.waiting
+            guard on, n > 0, !service.undoWorks else { return service.deletesByItself = on }
+            pending = Pending(n) { service.deletesByItself = true }
+        }
+    }
+
+    var body: some View {
+        Form {
+            if let service = app.service {
+                @Bindable var service = service
+                Section {
+                    Toggle("Delete mail from senders I decided on as it arrives", isOn: automatic(service))
+                } header: {
+                    Text(service.email)
+                } footer: {
+                    Text("Turning this on also moves the \(service.dashboard.waiting.formatted()) waiting now to Trash. The app checks for new mail every half hour while it's open.")
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Toggle("Unsubscribe when I delete a sender's emails", isOn: $service.unsubscribesByItself)
+                    Toggle("Send unsubscribe emails without asking", isOn: $service.sendsWithoutAsking)
+                } footer: {
+                    Text("Deletes and unsubscribes start 30 seconds after your last decision. Undo before then to stay subscribed. The app always asks before emailing an address that may belong to a person.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .confirming($pending)
     }
 }
 

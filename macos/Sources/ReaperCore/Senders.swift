@@ -27,7 +27,7 @@ public struct SenderAction: Codable, Sendable, Identifiable {
     public var moved: [Moved] = []
     var trashValidity: String?
     public var undone = false
-    /// Old notices or senders that stopped: nothing is unsubscribed.
+    /// Old or big emails rather than a sender: nothing is unsubscribed.
     var notices: Bool?
     public var error: String?
 }
@@ -69,6 +69,8 @@ public struct SenderBoard: Sendable {
     public var oneOffs: [ReviewItem] = []
     /// Delivery updates, statement notices and calendar reminders over 30 days old.
     public var notices: [ReviewItem] = []
+    /// The biggest emails you could delete, once their sizes are known.
+    public var biggest: [ReviewItem] = []
     /// Emails your earlier decisions cover that haven't been moved yet.
     public var waiting: [ReviewItem] = []
     /// Suggested emails from senders still active.
@@ -143,6 +145,14 @@ extension ReviewService {
         next.oneOffs = next.senders.filter { !$0.stopped && $0.suggested.count == 1 }
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.notices.sort(by: newest)
+        if let sizes = storage?.sizes {
+            let going = Set(next.waiting.map(\.id))
+            next.biggest = Array(items.values.filter {
+                // Emails with documents attached are never deleted, so aren't offered
+                (sizes[$0.id] ?? 0) >= 1_000_000 && $0.row.reason != "attachment" && book.decisions[$0.address] != .keep
+                    && !inFlight.contains($0.id) && !handled.contains($0.id) && !going.contains($0.id)
+            }.sorted { (sizes[$0.id]!, $0.id) > (sizes[$1.id]!, $1.id) }.prefix(100))
+        }
         next.stopped = next.senders.filter(\.stopped)
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.suggestions = next.senders.reduce(0) { $0 + ($1.stopped ? 0 : $1.suggested.count) }
@@ -213,7 +223,7 @@ extension ReviewService {
         try decideOld("Senders that stopped", board.stopped, shown, picked)
     }
 
-    private func decideOld(_ name: String, _ all: [ReviewItem], _ shown: [ReviewItem], _ picked: Set<String>) throws {
+    func decideOld(_ name: String, _ all: [ReviewItem], _ shown: [ReviewItem], _ picked: Set<String>) throws {
         let ids = Set(shown.map(\.id)).intersection(all.map(\.id))
         let chosen = ids.intersection(picked)
         guard !ids.isEmpty else { return }
@@ -263,6 +273,7 @@ extension ReviewService {
             throw error
         }
         inFlight.formUnion(uids)
+        coolUntil = Date() + cooldown  // any decision: you're still at it
         if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) })) }
         settle()
     }
@@ -285,6 +296,7 @@ extension ReviewService {
             book.returned = (book.returned ?? []).union(uids)
             return true
         }
+        nap?.cancel()
         if a.moved.isEmpty, movingID != id { try markUndone(id) } else { enqueue(.restore(id)) }
         settle()
     }
@@ -308,21 +320,53 @@ extension ReviewService {
 
     private func enqueue(_ op: MoveOp) {
         ops.append(op)
+        nap?.cancel()
         guard mover == nil else { return }
         mover = Task {
-            while !ops.isEmpty { await perform(ops.removeFirst()) }
+            while let op = await nextOp() { await perform(op) }
             mover = nil
+            coolUntil = nil
         }
     }
 
+    /// Putting emails back starts at once. Deletes wait until you've decided
+    /// nothing for a while: until then the mail server isn't asked anything.
+    private func nextOp() async -> MoveOp? {
+        while !ops.isEmpty {
+            if let i = ops.firstIndex(where: { if case .restore = $0 { true } else { false } }) { return ops.remove(at: i) }
+            let left = coolUntil?.timeIntervalSinceNow ?? 0
+            if left <= 0 { return ops.removeFirst() }
+            let sleep = Task { _ = try? await Task.sleep(for: .seconds(left)) }
+            nap = sleep
+            await sleep.value
+            nap = nil
+        }
+        return nil
+    }
+
+    /// True while deletes are queued but none has started.
+    public var isCooling: Bool { moving == nil && !ops.isEmpty }
+
+    /// How many emails of this decision haven't started moving.
+    public func queued(_ id: Int) -> Int {
+        ops.reduce(0) { n, op in if case .move(id, let uids) = op { n + uids.count } else { n } }
+    }
+
     private func perform(_ op: MoveOp) async {
+        var again = false
         switch op {
         case .move(let id, let uids):
             movingID = id
             moving = "Moving \(uids.count.formatted()) to Trash"
-            do { try await move(id, uids) } catch { try? edit(id) { $0.error = error.localizedDescription } }
+            var moved = true
+            do { try await move(id, uids) } catch {
+                moved = false
+                try? edit(id) { $0.error = error.localizedDescription }
+            }
             inFlight.subtract(uids)
             unsubscribe(after: id)
+            // A scan may have found more while this waited. Not after a failure, which would repeat
+            again = moved
         case .restore(let id):
             restoring = id
             moving = "Putting emails back"
@@ -332,6 +376,7 @@ extension ReviewService {
         restoring = nil
         moving = nil
         settle()
+        if again { deleteDecided() }
     }
 
     private func mailbox() throws -> Mailbox {

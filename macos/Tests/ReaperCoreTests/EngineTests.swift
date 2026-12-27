@@ -20,6 +20,7 @@ private let mail: [Int: String] = [
     let s = try ReviewService(email: "me@example.com", home: home, local: local, claudeKey: { nil }) { box }
     s.config.plan = plan
     s.takesMail = { _ in true }
+    s.cooldown = 0
     s.stoppedAfter = .infinity  // the test emails are from 2020
     s.refresh()
     return s
@@ -192,6 +193,13 @@ private let mail: [Int: String] = [
         #expect(state(s, shop) == .ready)
     }
 
+    @Test func readsSizesAndStorage() async throws {
+        let server = try await FakeIMAP(mail)
+        #expect(try await server.mailbox.sizes() == Dictionary(uniqueKeysWithValues: mail.map { ("\($0)", $1.utf8.count) }))
+        let q = try await server.mailbox.quota()
+        #expect(q?.used == 14_000_000 * 1024 && q?.limit == 15 << 30)
+    }
+
     @Test func incomingRateAveragesWholeDays() throws {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = .gmt
@@ -199,16 +207,71 @@ private let mail: [Int: String] = [
         let today = utc.startOfDay(for: now)
         func at(_ daysAgo: Int) -> Date { today - Double(daysAgo) * 86400 + 60 }
         // 2 a day for 40 days, 1 of them kept; then 1 a day for the last 8; and today's
-        var emails = (9...48).flatMap { [(date: at($0), stayed: true), (date: at($0), stayed: false)] }
-        emails += (1...8).map { (date: at($0), stayed: true) }
-        emails += [(date: at(0), stayed: true), (date: Date(timeIntervalSince1970: 0), stayed: true)]
+        var emails = (9...48).flatMap { [(date: at($0), stayed: true, waiting: true), (date: at($0), stayed: false, waiting: false)] }
+        emails += (1...8).map { (date: at($0), stayed: true, waiting: false) }
+        emails += [(date: at(0), stayed: true, waiting: false), (date: Date(timeIntervalSince1970: 0), stayed: true, waiting: false)]
         let r = IncomingRate.build(emails, began: at(9), now: now, calendar: utc)
         #expect(r.days.count == 42 && r.days.last!.date == today - 86400)
-        #expect(r.days[0].arrivedAverage == 2 && r.days[0].stayedAverage == 1)
+        #expect(r.days[0].arrivedAverage == 2 && r.days[0].stayedAverage == 1 && r.days[0].decidedAverage == 0)
         #expect(r.days.last!.arrivedAverage == 1 && r.before == 2 && r.since == 1)
         let early = IncomingRate.build(emails, began: at(3), now: now, calendar: utc)
         #expect(early.since == nil && early.before != nil)
         #expect(IncomingRate.build([], began: nil).days.isEmpty)
+    }
+
+    @Test func waitsBeforeTouchingTheServer() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s)
+        s.cooldown = 0.6
+        let all = server.inbox.count
+        try s.decide(shop, .suggested)
+        let first = s.actions[0].id
+        #expect(s.isCooling && s.queued(first) > 0 && s.board.senders.allSatisfy { $0.address != shop })
+        try await Task.sleep(for: .milliseconds(350))
+        // Another decision starts the wait again
+        let other = s.board.senders[0]
+        try s.decide(other.address, .everything)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(s.isCooling && s.moving == nil && server.inbox.count == all)
+        // Undone before it began: nothing had to be brought back
+        try s.undo(first)
+        #expect(s.queued(first) == 0 && s.actions[0].undone && !s.undoWorks)
+        await s.wait()
+        #expect(!s.isCooling && s.coolUntil == nil && server.inbox.count == all - other.items.count)
+        #expect(s.board.senders.contains { $0.address == shop })
+        // Bringing emails back doesn't wait
+        s.cooldown = 30
+        try s.undo(s.actions[1].id)
+        await s.wait()
+        #expect(server.inbox.count == all && s.undoWorks)
+    }
+
+    @Test func dashboardOffersWhatIsWorthDoing() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 3)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        try await scan(s, 3)
+        s.items["14"]!.row.date = Date() - 86400
+        s.items["12"]!.isNotice = true
+        s.refresh()
+        var d = s.dashboard
+        #expect(d.waiting == 2 && abs(d.waitingPerDay - 1.0 / 30) < 1e-9 && d.clutter.map(\.id) == ["12"] && !d.loudestMatter)
+
+        #expect(s.board.biggest.isEmpty)
+        await s.loadStorage()
+        #expect(s.storage?.limit == 15 << 30 && s.size([s.items["12"]!]) == mail[12]!.utf8.count && s.board.biggest.isEmpty)
+        s.storage!.sizes["15"] = 5_000_000
+        s.storage!.sizes["16"] = 9_000_000  // already on its way out
+        s.refresh()
+        #expect(s.board.biggest.map(\.id) == ["15"])
+        try s.deleteBiggest(["15"])
+        try s.clearClutter()
+        await s.wait()
+        d = s.dashboard
+        #expect(server.inbox.keys.sorted() == [14, 16] && d.clutter.isEmpty && s.board.biggest.isEmpty && s.unsubscribed.isEmpty)
     }
 
     @Test func gathersOldNoticesOnly() async throws {

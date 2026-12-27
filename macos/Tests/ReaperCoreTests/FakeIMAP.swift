@@ -80,7 +80,7 @@ final class FakeIMAP: @unchecked Sendable {
             let good = "AUTHENTICATE PLAIN " + Data("\0me@example.com\0\(password)".utf8).base64EncodedString()
             return rest == good ? ok : "\(tag) NO [AUTHENTICATIONFAILED] wrong\r\n"
         }
-        if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1\(uidplus ? " UIDPLUS" : "")\(move ? " MOVE" : "")\r\n" + ok }
+        if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1 QUOTA\(uidplus ? " UIDPLUS" : "")\(move ? " MOVE" : "")\r\n" + ok }
         if rest.hasPrefix("EXAMINE") || rest.hasPrefix("SELECT") {
             folder = rest.contains("Trash") ? "Trash" : "INBOX"
             return "* OK [UIDVALIDITY \(folder == "Trash" ? 70 : validity)] ok\r\n" + ok
@@ -90,6 +90,10 @@ final class FakeIMAP: @unchecked Sendable {
         }
         if rest.hasPrefix("LIST") {
             return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren\(marksTrash ? " \\Trash" : "")) \"/\" \"\(marksTrash ? "[Gmail]/" : "")Trash\"\r\n" + ok
+        }
+        if rest.hasPrefix("GETQUOTAROOT") { return "* QUOTAROOT \"INBOX\" \"\"\r\n* QUOTA \"\" (STORAGE 14000000 15728640)\r\n" + ok }
+        if rest.hasSuffix("(UID RFC822.SIZE)") {
+            return inbox.keys.sorted().map { "* 1 FETCH (UID \($0) RFC822.SIZE \(inbox[$0]!.utf8.count))\r\n" }.joined() + ok
         }
         if rest.hasPrefix("UID FETCH") {
             if dropFetches > 0 {

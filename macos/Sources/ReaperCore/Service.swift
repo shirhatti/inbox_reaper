@@ -45,6 +45,9 @@ public final class ReviewService {
     /// Emails waiting to be moved to Trash.
     @ObservationIgnored var inFlight: Set<String> = []
 
+    public internal(set) var storage: Storage?
+    @ObservationIgnored var loadingStorage = false
+
     /// The latest unsubscribe result by address, and the ones under way.
     var unsubscribed: [String: UnsubscribeResult] = [:]
     var unsubscribing: Set<String> = []
@@ -54,7 +57,13 @@ public final class ReviewService {
     /// Senders quiet for this long have stopped by themselves.
     @ObservationIgnored var stoppedAfter: TimeInterval = 365 * 86400
     /// Time to undo a delete before its senders are told: that can't be taken back.
-    @ObservationIgnored var grace: Duration = .seconds(10)
+    /// Counted from the move, which itself waits for `cooldown`.
+    @ObservationIgnored var grace: Duration = .zero
+    /// How long after your last decision deletes start, so undoing a slip costs nothing.
+    @ObservationIgnored var cooldown: TimeInterval = 30
+    /// When the queued deletes start, unless you decide something else first.
+    public internal(set) var coolUntil: Date?
+    @ObservationIgnored var nap: Task<Void, Never>?
 
     public private(set) var samples: [Sample] = []
     public private(set) var labels: [String: EmailLabel] = [:]
