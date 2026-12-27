@@ -5,6 +5,15 @@ import SwiftUI
 struct UnsubscribeView: View {
     let service: ReviewService
     @State private var senders: [UnsubscribeSender] = []
+    /// Titles of the closed sections, one a line.
+    @AppStorage("unsubscribeCollapsed") private var collapsed = ""
+
+    private func isOpen(_ g: Group) -> Bool { !collapsed.components(separatedBy: "\n").contains(g.title) }
+    private func toggle(_ g: Group) {
+        var titles = Set(collapsed.components(separatedBy: "\n").filter { !$0.isEmpty })
+        if titles.remove(g.title) == nil { titles.insert(g.title) }
+        collapsed = titles.sorted().joined(separator: "\n")
+    }
 
     private struct Group: Identifiable {
         var title: String
@@ -44,17 +53,26 @@ struct UnsubscribeView: View {
             List {
                 ForEach(groups) { g in
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(g.title) (\(g.senders.count.formatted()))").font(.headline)
-                            if !g.note.isEmpty { Text(g.note).font(.callout).foregroundStyle(.secondary) }
+                        Button { withAnimation { toggle(g) } } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                                    .rotationEffect(.degrees(isOpen(g) ? 90 : 0))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(g.title) (\(g.senders.count.formatted()))").font(.headline)
+                                    if isOpen(g), !g.note.isEmpty { Text(g.note).font(.callout).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                            }
+                            .contentShape(.rect)
                         }
-                        Spacer()
+                        .buttonStyle(.plain)
+                        .accessibilityValue(isOpen(g) ? "Expanded" : "Collapsed")
                         if g.senders[0].state == .ready, g.senders.count > 1 {
                             Button("Unsubscribe All") { service.unsubscribe(g.senders) }
                         }
                     }
                     .padding(.top, 10)
-                    ForEach(g.senders) { row($0) }
+                    if isOpen(g) { ForEach(g.senders) { row($0) } }
                 }
             }
             .overlay {
