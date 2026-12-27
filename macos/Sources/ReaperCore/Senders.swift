@@ -79,7 +79,7 @@ public struct SenderBoard: Sendable {
 }
 
 enum MoveOp {
-    case move(Int, [String])
+    case move(Int, [String], due: Date)
     case restore(Int)
 }
 
@@ -275,8 +275,7 @@ extension ReviewService {
             throw error
         }
         inFlight.formUnion(uids)
-        coolUntil = Date() + cooldown  // any decision: you're still at it
-        if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) })) }
+        if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }, due: Date() + cooldown)) }
         settle()
     }
 
@@ -293,7 +292,7 @@ extension ReviewService {
         try checkCommandLineTool()
         // Not started yet: nothing to bring back
         ops.removeAll {
-            guard case .move(id, let uids) = $0 else { return false }
+            guard case .move(id, let uids, _) = $0 else { return false }
             inFlight.subtract(uids)
             book.returned = (book.returned ?? []).union(uids)
             return true
@@ -327,16 +326,15 @@ extension ReviewService {
         mover = Task {
             while let op = await nextOp() { await perform(op) }
             mover = nil
-            coolUntil = nil
         }
     }
 
-    /// Putting emails back starts at once. Deletes wait until you've decided
-    /// nothing for a while: until then the mail server isn't asked anything.
+    /// Putting emails back starts at once. A delete waits until `cooldown` after
+    /// its own decision, however many others you make meanwhile.
     private func nextOp() async -> MoveOp? {
         while !ops.isEmpty {
             if let i = ops.firstIndex(where: { if case .restore = $0 { true } else { false } }) { return ops.remove(at: i) }
-            let left = coolUntil?.timeIntervalSinceNow ?? 0
+            let left = nextMove?.timeIntervalSinceNow ?? 0
             if left <= 0 { return ops.removeFirst() }
             let sleep = Task { _ = try? await Task.sleep(for: .seconds(left)) }
             nap = sleep
@@ -346,18 +344,28 @@ extension ReviewService {
         return nil
     }
 
+    /// When the next queued delete may start.
+    public var nextMove: Date? {
+        ops.lazy.compactMap { if case .move(_, _, let due) = $0 { due } else { nil } }.first
+    }
+
+    /// When this decision's delete may start, if it hasn't.
+    public func due(_ id: Int) -> Date? {
+        ops.lazy.compactMap { if case .move(id, _, let due) = $0 { due } else { nil } }.first
+    }
+
     /// True while deletes are queued but none has started.
     public var isCooling: Bool { moving == nil && !ops.isEmpty }
 
     /// How many emails of this decision haven't started moving.
     public func queued(_ id: Int) -> Int {
-        ops.reduce(0) { n, op in if case .move(id, let uids) = op { n + uids.count } else { n } }
+        ops.reduce(0) { n, op in if case .move(id, let uids, _) = op { n + uids.count } else { n } }
     }
 
     private func perform(_ op: MoveOp) async {
         var again = false
         switch op {
-        case .move(let id, let uids):
+        case .move(let id, let uids, _):
             movingID = id
             moving = "Moving \(uids.count.formatted()) to Trash"
             var moved = true

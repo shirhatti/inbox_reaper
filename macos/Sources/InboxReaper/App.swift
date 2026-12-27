@@ -84,6 +84,10 @@ final class AppModel {
         }
     }
 
+    /// Accounts with something going on, for the sidebar.
+    var working: [ReviewService] {
+        services.values.filter { $0.isBusy || $0.moving != nil || $0.isCooling }.sorted { $0.email < $1.email }
+    }
     var isMoving: Bool { services.values.contains { $0.moving != nil || $0.isCooling } }
     var isWorking: Bool { isMoving || services.values.contains(where: \.isBusy) }
 
@@ -195,6 +199,14 @@ struct RootView: View {
                     .labelsHidden()
                     .padding(.horizontal, 10)
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                // On every page, so it's never a guess whether anything is happening
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(app.working, id: \.email) { WorkStatus(service: $0, named: app.accounts.count > 1) }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } detail: {
             if let service = app.service {

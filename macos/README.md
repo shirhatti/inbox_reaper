@@ -35,7 +35,7 @@ folders (RFC 6154). Sent mail is left out: anything also in Sent, from the accou
 itself, or without a Message-ID is skipped. Undo returns an email to its own folder.
 
 Everything works from the keyboard; each page lists its keys at the bottom. D accepts a
-sender's suggestions without asking. Deletes start 30 seconds after your last decision,
+sender's suggestions without asking. Each delete starts 30 seconds after its decision,
 so Undo (⌘Z) before then costs nothing and the mail server isn't touched. Bigger deletes
 ask first (Return for yes, Escape for no) until Undo has brought emails back once on the
 account. Automatic deleting
@@ -63,7 +63,7 @@ or government notices, are left to you. Results are kept in `unsubscribed.jsonl`
 under Unsubscribe. Settings turns it off. After you open
 a sender's own page, its row stays highlighted until you mark it done. Undoing a delete later doesn't resubscribe you.
 
-With the on-device model, or none, the app scans by itself in batches of 500 until the
+With the on-device model, or none, the app scans by itself, newest first, in batches of 500 until the
 INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With
 Claude it scans only when asked, because that costs money.
 
@@ -76,7 +76,9 @@ until it's shown to help on new labels:
 reaper-check labels ~/.inbox-reaper/<email> mlx-community/Qwen3.5-4B-MLX-4bit scores.json 2026-12-22T00:00:00Z
 ```
 
-Each scan is a "batch" on disk, the name the Python tool uses.
+Each scan is a "batch" on disk, the name the Python tool uses. That tool scans oldest
+first from the last message number scanned, so in an account the app has started it finds
+only newer mail.
 
 Test with a copy of the data by setting `INBOX_REAPER_HOME`. Run the tests with:
 

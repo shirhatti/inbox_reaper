@@ -42,7 +42,7 @@ private let mail: [Int: String] = [
         let b = try #require(s.pages.first)
         #expect(b.status == .ready && b.size == 5 && b.remainingAfter == 1)
         #expect(s.board.senders.map(\.address) == [shop, "ann.lee@example.org"])
-        #expect(s.board.senders[0].suggested == ["11", "13", "14"] && s.board.senders[0].items.count == 4)
+        #expect(s.board.senders[0].suggested == ["13", "14", "16"] && s.board.senders[0].items.count == 4)
         #expect(server.inbox.count == 6)
         for verb in ["STORE", "COPY", "MOVE", "EXPUNGE", "SELECT"] { #expect(server.seen(verb).isEmpty) }
     }
@@ -120,13 +120,13 @@ private let mail: [Int: String] = [
         try await scan(s, 3)
         try s.decide(shop, .suggested)
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [12, 14, 15, 16])
+        #expect(server.inbox.keys.sorted() == [11, 12, 13, 15])
         try await scan(s, 3)
-        #expect(group(s, shop) == nil && Set(s.board.waiting.map(\.id)) == ["14", "16"])
-        #expect(server.inbox.count == 4 && s.pages[1].status == .ready)
+        #expect(group(s, shop) == nil && Set(s.board.waiting.map(\.id)) == ["11", "13"])
+        #expect(server.inbox.count == 4 && s.pages[0].status == .ready)
         try s.applyEarlierDecisions()
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [12, 15] && s.pages[1].status == .done)
+        #expect(server.inbox.keys.sorted() == [12, 15] && s.pages[0].status == .done)
     }
 
     @Test func decidedSendersCanBeDeletedAutomatically() async throws {
@@ -136,10 +136,10 @@ private let mail: [Int: String] = [
         try s.decide(shop, .suggested)
         await s.wait()
         try await scan(s, 1)
-        #expect(server.inbox.keys.sorted() == [12, 14, 15, 16])
+        #expect(server.inbox.keys.sorted() == [11, 12, 13, 15])
         s.deletesByItself = true  // takes the one waiting
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [12, 15, 16])
+        #expect(server.inbox.keys.sorted() == [11, 12, 15])
         try await scan(s, 2)
         await s.wait()
         #expect(server.inbox.keys.sorted() == [12, 15] && s.actions.count == 3)
@@ -267,30 +267,59 @@ private let mail: [Int: String] = [
         #expect(s.actions[1].error != nil && server.archive[2] != nil && server.trash.isEmpty)
     }
 
+    @Test func scansNewestFirstAroundOlderPages() async throws {
+        let day = { (n: Int) in "Date: " + (Date() - Double(n) * 86400).formatted(.verbatim("\(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) 12:00:00 +0000", locale: .init(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: .init(identifier: .gregorian))) }
+        // Two a day for 40 days, UID 100 the newest
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (21...100).map { u in
+            (u, "From: S <s@s.example>\r\nSubject: Notes\r\n\(day((101 - u) / 2 + 1))\r\n\r\nHi")
+        }))
+        let s = try service(server)
+        // A page from when scans ran oldest first
+        s.state.batches = [Batch(id: 1, firstUID: 21, lastUID: 30, size: 10, status: .done)]
+        s.state.batches[0].remainingAfter = 70
+        #expect(await s.incomingRate() == nil)
+        try await scan(s, 10)
+        #expect(s.pages.map(\.firstUID) == [21, 91] && s.pages.map(\.lastUID) == [30, 100] && s.unscanned == 60)
+        #expect(server.seen("UID FETCH").first?.contains("FETCH 100,99,") == true)
+        #expect(await s.incomingRate() == nil)  // under a week: nothing to draw
+        server.inbox[101] = message("New")
+        try await scan(s, 41)
+        #expect(s.pages.map(\.firstUID) == [21, 51, 91] && s.unscanned == 20)
+        let rate = try #require(await s.incomingRate())
+        #expect(rate.from != nil && rate.days.allSatisfy { $0.date > rate.from! } && rate.days.count >= 8)
+        #expect(rate.days.last!.arrivedAverage > 1.5)
+        try await scan(s, 100)
+        #expect(s.unscanned == 0 && s.scanned == 81 && s.pages.map(\.size).reduce(0, +) == 81)
+        #expect(await s.incomingRate()?.from == nil)
+        await #expect(throws: Never.self) { try await self.scan(s, 5) }
+        #expect(s.scanned == 81)  // nothing is scanned twice
+    }
+
     @Test func waitsBeforeTouchingTheServer() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)
         try await scan(s)
-        s.cooldown = 0.6
+        s.cooldown = 0.8
         let all = server.inbox.count
         try s.decide(shop, .suggested)
         let first = s.actions[0].id
-        #expect(s.isCooling && s.queued(first) > 0 && s.board.senders.allSatisfy { $0.address != shop })
-        try await Task.sleep(for: .milliseconds(350))
-        // Another decision starts the wait again
+        let due = try #require(s.due(first))
+        #expect(s.isCooling && s.queued(first) > 0 && group(s, shop) == nil && server.inbox.count == all)
+        try await Task.sleep(for: .milliseconds(400))
+        // Another decision has its own wait, and doesn't hold up the first
         let other = s.board.senders[0]
         try s.decide(other.address, .everything)
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(s.isCooling && s.moving == nil && server.inbox.count == all)
+        #expect(s.isCooling && s.due(first) == due && server.inbox.count == all)
+        while s.actions[0].moved.isEmpty || s.moving != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(Date() >= due && s.queued(2) == other.items.count && s.actions[1].moved.isEmpty)
         // Undone before it began: nothing had to be brought back
-        try s.undo(first)
-        #expect(s.queued(first) == 0 && s.actions[0].undone && !s.undoWorks)
+        try s.undo(2)
+        #expect(s.queued(2) == 0 && s.actions[1].undone && !s.undoWorks)
         await s.wait()
-        #expect(!s.isCooling && s.coolUntil == nil && server.inbox.count == all - other.items.count)
-        #expect(s.board.senders.contains { $0.address == shop })
+        #expect(!s.isCooling && s.nextMove == nil && server.inbox.count == all - s.actions[0].moved.count)
         // Bringing emails back doesn't wait
         s.cooldown = 30
-        try s.undo(s.actions[1].id)
+        try s.undo(first)
         await s.wait()
         #expect(server.inbox.count == all && s.undoWorks)
     }
@@ -302,7 +331,7 @@ private let mail: [Int: String] = [
         try s.decide(shop, .suggested)
         await s.wait()
         try await scan(s, 3)
-        s.items["14"]!.row.date = Date() - 86400
+        s.items["13"]!.row.date = Date() - 86400
         s.items["12"]!.isNotice = true
         s.refresh()
         var d = s.dashboard
@@ -312,14 +341,14 @@ private let mail: [Int: String] = [
         await s.loadStorage()
         #expect(s.storage?.limit == 15 << 30 && s.size([s.items["12"]!]) == mail[12]!.utf8.count && s.board.biggest.isEmpty)
         s.storage!.sizes["15"] = 5_000_000
-        s.storage!.sizes["16"] = 9_000_000  // already on its way out
+        s.storage!.sizes["11"] = 9_000_000  // already on its way out
         s.refresh()
         #expect(s.board.biggest.map(\.id) == ["15"])
         try s.deleteBiggest(["15"])
         try s.clearClutter()
         await s.wait()
         d = s.dashboard
-        #expect(server.inbox.keys.sorted() == [14, 16] && d.clutter.isEmpty && s.board.biggest.isEmpty && s.unsubscribed.isEmpty)
+        #expect(server.inbox.keys.sorted() == [11, 13] && d.clutter.isEmpty && s.board.biggest.isEmpty && s.unsubscribed.isEmpty)
     }
 
     @Test func gathersOldNoticesOnly() async throws {
@@ -360,7 +389,7 @@ private let mail: [Int: String] = [
         try await scan(s, 3)
         #expect(s.board.suggestions == 0 && s.board.waiting.isEmpty && s.pages.map(\.status) == [.done, .done])
         try s.undo(1)
-        #expect(group(s, shop)?.suggested == ["11", "13"])
+        #expect(group(s, shop)?.suggested == ["14", "16"])
         #expect(server.inbox.count == 6 && server.seen("SELECT").isEmpty)
     }
 
@@ -372,11 +401,11 @@ private let mail: [Int: String] = [
         let s = try service(server)
         try await scan(s, 2)
         #expect(s.board.oneOffs.count == 2)
-        try s.decideOneOffs(shown: s.board.oneOffs, picked: ["1"])
+        try s.decideOneOffs(shown: s.board.oneOffs, picked: ["3"])
         await s.wait()
-        #expect(server.inbox.keys.sorted() == [2, 3] && s.pages[0].status == .done && s.board.oneOffs.isEmpty)
+        #expect(server.inbox.keys.sorted() == [1, 2] && s.pages[0].status == .done && s.board.oneOffs.isEmpty)
         try await scan(s, 1)
-        #expect(s.board.oneOffs.map(\.id) == ["3"])
+        #expect(s.board.oneOffs.map(\.id) == ["1"])
     }
 
     @Test func failedCopyToTrashDeletesNothing() async throws {
@@ -512,7 +541,7 @@ private let mail: [Int: String] = [
         #expect(again.job == nil)
         try again.startScanning()
         await again.wait()
-        #expect(again.unscanned == 0 && Set(again.board.waiting.map(\.id)) == ["14", "16"])
+        #expect(again.unscanned == 0 && Set(again.board.waiting.map(\.id)) == ["11", "13"])
     }
 
     @Test func claudeNeverScansByItself() async throws {
@@ -823,7 +852,7 @@ private let mail: [Int: String] = [
         let s = try service(server, plan: .claude)
         try s.scanNextPage(6)
         await s.wait()
-        #expect(s.job?.failed == true && s.pages.isEmpty && s.state.cursor == 0)
+        #expect(s.job?.failed == true && s.pages.isEmpty && s.unscanned == nil)
         #expect(server.commands.isEmpty)
     }
 }

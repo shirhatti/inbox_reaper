@@ -21,7 +21,7 @@ private struct NothingLeft: LocalizedError {
 /// One account's cleanup. This file scans; `Senders.swift` holds your decisions
 /// about what was found, and the only code that moves emails.
 ///
-/// The INBOX is scanned oldest first, a page at a time. On disk a page is a
+/// The INBOX is scanned newest first, a page at a time. On disk a page is a
 /// "batch", the format shared with the command-line tool.
 @MainActor @Observable
 public final class ReviewService {
@@ -59,10 +59,8 @@ public final class ReviewService {
     /// Time to undo a delete before its senders are told: that can't be taken back.
     /// Counted from the move, which itself waits for `cooldown`.
     @ObservationIgnored var grace: Duration = .zero
-    /// How long after your last decision deletes start, so undoing a slip costs nothing.
+    /// How long after each decision its delete starts, so undoing a slip costs nothing.
     @ObservationIgnored var cooldown: TimeInterval = 30
-    /// When the queued deletes start, unless you decide something else first.
-    public internal(set) var coolUntil: Date?
     @ObservationIgnored var nap: Task<Void, Never>?
 
     public private(set) var samples: [Sample] = []
@@ -146,8 +144,12 @@ public final class ReviewService {
         state.batches.filter { $0.status != .discarded && $0.status != .failed }
             .sorted { ($0.firstUID, $0.id) < ($1.firstUID, $1.id) }
     }
-    /// Emails after the last scanned page (nil before the first scan).
-    public var unscanned: Int? { pages.last { $0.size > 0 }?.remainingAfter }
+    private var latest: Batch? { pages.filter { $0.size > 0 }.max { $0.id < $1.id } }
+    /// Emails the latest page left (nil before the first scan).
+    public var unscanned: Int? { latest?.remainingAfter }
+    /// The latest finished page with nothing newer left out: everything from its
+    /// oldest email on has been scanned.
+    var frontier: Batch? { pages.filter { $0.newestFirst == true && $0.size > 0 && $0.status != .dryRun }.max { $0.id < $1.id } }
     public var isScanningNewPage: Bool { state.batches.contains { $0.status == .dryRun } }
     func save() throws {
         try FileManager.default.createDirectory(at: files.review, withIntermediateDirectories: true)
@@ -221,6 +223,12 @@ public final class ReviewService {
         return unscanned.map { $0 + p.total - p.processed }
     }
 
+    /// Emails scanned, counting those done in the running scan.
+    public var scannedNow: Int {
+        guard let job, job.running, job.kind == .dryRun, isScanningNewPage else { return scanned }
+        return scanned + (job.progress?.processed ?? 0)
+    }
+
     /// Carries on where scanning left off, unless you paused it or never started.
     public func resumeScanning() {
         deleteDecided()
@@ -254,7 +262,7 @@ public final class ReviewService {
                 } catch is CancellationError {
                     break
                 } catch is NothingLeft {
-                    if let last = pages.last(where: { $0.size > 0 }) { try? update(last.id) { $0.remainingAfter = 0 } }
+                    if let last = latest { try? update(last.id) { $0.remainingAfter = 0 } }
                     ending = ("The whole INBOX has been scanned", false)
                     break
                 } catch where Self.isPassing(error) {
@@ -295,8 +303,7 @@ public final class ReviewService {
 
     private func newBatch() throws -> Int {
         let id = (state.batches.map(\.id).max() ?? 0) + 1
-        let cursor = state.cursor
-        state.batches.append(Batch(id: id, firstUID: cursor + 1, lastUID: cursor))
+        state.batches.append(Batch(id: id, firstUID: 0, lastUID: 0))
         try save()
         return id
     }
@@ -324,8 +331,7 @@ public final class ReviewService {
         _ id: Int, _ size: Int, _ report: @escaping @MainActor ((inout Job) -> Void) -> Void
     ) async throws -> String {
         do {
-            let after = state.batches.filter { $0.id != id && $0.status != .discarded && $0.status != .failed }
-                .map(\.lastUID).max() ?? 0
+            let done = state.ranges(except: id)
             let (pipeline, claude) = try pipeline()
             let mailbox = try connect()
             defer { Task { await mailbox.close() } }
@@ -335,8 +341,8 @@ public final class ReviewService {
                 throw ReaperError("The mail server renumbered the INBOX since earlier scans, so they can't be continued.")
             }
             // Emails an undo put back have new numbers, but were scanned already
-            let later = all.filter { $0 > after && items[String($0)] == nil }
-            let uids = Array(later.prefix(size))
+            let left = all.filter { u in items[String(u)] == nil && !done.contains { $0.contains(u) } }
+            let uids = Array(left.suffix(size))  // the newest, ascending
             guard !uids.isEmpty else { throw NothingLeft() }
             let dir = files.batch(id)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -347,11 +353,12 @@ public final class ReviewService {
                 $0.lastUID = uids.last!
                 $0.size = uids.count
                 $0.uidvalidity = validity
-                $0.remainingAfter = later.count - uids.count
+                $0.remainingAfter = left.count - uids.count
+                $0.newestFirst = true
             }
             report { $0.message = "Scanning \(uids.count.formatted()) emails" }
             let progress = try await scan(
-                uids.map(String.init), pipeline, claude, mailbox, to: dir.appending(path: "report.jsonl"), report)
+                uids.reversed().map(String.init), pipeline, claude, mailbox, to: dir.appending(path: "report.jsonl"), report)
             guard batch(id)?.status == .dryRun else { throw CancellationError() }
             try update(id) {
                 $0.proposed = progress.deletes

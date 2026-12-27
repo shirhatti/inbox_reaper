@@ -376,7 +376,7 @@ struct CleanupSettings: View {
                     Toggle("Unsubscribe when I delete a sender's emails", isOn: $service.unsubscribesByItself)
                     Toggle("Send unsubscribe emails without asking", isOn: $service.sendsWithoutAsking)
                 } footer: {
-                    Text("Deletes and unsubscribes start 30 seconds after your last decision. Undo before then to stay subscribed. The app always asks before emailing an address that may belong to a person.")
+                    Text("Each delete starts 30 seconds after you decide, and unsubscribes follow it. Undo before then to stay subscribed. The app always asks before emailing an address that may belong to a person.")
                         .foregroundStyle(.secondary)
                 }
             }

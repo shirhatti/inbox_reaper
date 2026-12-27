@@ -60,7 +60,7 @@ struct HomeView: View {
             // Deletes come in bursts: draw once they settle
             if rate != nil { try? await Task.sleep(for: .seconds(1)) }
             guard !Task.isCancelled else { return }
-            if service.unscanned == 0 { rate = await service.incomingRate() }
+            rate = await service.incomingRate()
         }
         .task(id: service.unsubscribeVersion) {
             failed = service.unsubscribeSenders().count { if case .failed = $0.state { true } else { false } }
@@ -77,21 +77,22 @@ struct HomeView: View {
     // MARK: graph
 
     @ViewBuilder private func graph(_ d: Dashboard) -> some View {
-        if service.unscanned != 0 {
-            ContentUnavailableView {
-                Label(service.isBusy ? "Scanning your INBOX" : "Not scanned yet", systemImage: "chart.xyaxis.line")
-            } description: {
-                Text("Your graph appears once the whole INBOX has been scanned: the newest emails come last.")
-            } actions: {
-                Button(service.isBusy ? "Decide While It Scans" : "Go to Senders") { app.show(.senders) }
-            }
-            .frame(height: 300)
-        } else if let rate, !rate.days.isEmpty {
+        if service.unscanned != 0 { ScanStatus(service: service) }
+        if let rate, !rate.days.isEmpty {
             headline(rate)
             chart(rate, Array(rate.days.suffix(span.days)), preview: d.waitingPerDay >= 0.1)
                 .frame(height: 270)
+        } else if service.unscanned != 0 {
+            ContentUnavailableView {
+                Label(service.isBusy ? "Scanning your newest emails" : "Not scanned yet", systemImage: "chart.xyaxis.line")
+            } description: {
+                Text("Your graph appears once two weeks of mail have been scanned, and grows from there.")
+            } actions: {
+                Button(service.isBusy ? "Decide While It Scans" : "Go to Senders") { app.show(.senders) }
+            }
+            .frame(maxWidth: .infinity).frame(height: 300)
         } else if rate != nil {
-            ContentUnavailableView("Not enough emails yet", systemImage: "chart.xyaxis.line").frame(height: 300)
+            ContentUnavailableView("Not enough emails yet", systemImage: "chart.xyaxis.line").frame(maxWidth: .infinity).frame(height: 300)
         } else {
             ProgressView().frame(maxWidth: .infinity).frame(height: 340)
         }
@@ -121,7 +122,7 @@ struct HomeView: View {
         if let since = rate.since, let before = rate.before {
             return "\(number(since)) a day arrive since unsubscribing began, \(number(before)) before"
         }
-        return "Last 30 days. \(number(arrived)) a day arrive before your deletes."
+        return "Last \(min(30, rate.days.count).formatted()) days. \(number(arrived)) a day arrive before your deletes."
     }
 
     private func chart(_ rate: IncomingRate, _ days: [IncomingRate.Day], preview: Bool) -> some View {

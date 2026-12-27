@@ -204,26 +204,11 @@ struct SendersView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(headline)
                     .font(.headline)
-                Text(progress).font(.callout).foregroundStyle(.secondary)
+                ScanProgress(service: service)
             }
             .monospacedDigit()
             Spacer()
-            if let job = service.job, job.background, job.running {
-                ProgressView().controlSize(.small)
-                Button("Pause Scanning") { service.stop() }.disabled(service.config.paused == true)
-            } else if !service.isBusy, service.unscanned != 0 {
-                if service.scansByItself {
-                    Button(service.unscanned == nil ? "Start Scanning" : "Resume Scanning") {
-                        app.attempt { try service.startScanning() }
-                    }
-                    .help("Runs in the background while you decide")
-                } else {
-                    Button("Scan \(min(service.config.batchSize, service.unscanned ?? .max).formatted())\(service.unscanned == nil ? "" : " More")") {
-                        app.attempt { try service.scanNextPage(service.config.batchSize) }
-                    }
-                    .help("Claude reads the emails nothing else can decide. Expect roughly $5 to $8 for 2,000.")
-                }
-            }
+            ScanControls(service: service)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -240,22 +225,6 @@ struct SendersView: View {
             return "\(active.count.formatted()) sender\(active.count == 1 ? "" : "s") to decide, about \(total.formatted(.number.precision(.fractionLength(0)))) emails a month"
         }
         return "The first 10 senders send \((top / total).formatted(.percent.precision(.fractionLength(0)))) of the mail left to decide"
-    }
-
-    private var progress: String {
-        let job = service.job.flatMap { $0.background && $0.running ? $0 : nil }
-        if job != nil, let f = app.modelDownload { return "Getting the on-device model ready, \(f.formatted(.percent.precision(.fractionLength(0))))" }
-        if let job, job.progress == nil, job.message != "Scanning" { return job.message }
-        guard let left = service.leftToScan else {
-            return job == nil ? "Scanning suggests what to delete. It changes nothing in your INBOX." : "Finding your emails"
-        }
-        if left == 0 { return "The whole INBOX has been scanned" }
-        var s = "\(left.formatted()) emails still to scan"
-        if job != nil, service.scanRate > 0 {
-            let time = Duration.seconds(Double(left) / service.scanRate)
-            s += ", about \(time.formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 1)))"
-        }
-        return s
     }
 
     private var waiting: some View {
@@ -592,11 +561,11 @@ struct UndoBar: View {
                         Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).lineLimit(2)
                     } else {
                         let n = service.queued(a.id)
-                        if n > 0, let until = service.coolUntil, until > .now {
+                        if n > 0, let until = service.due(a.id), until > .now {
                             Text("\(a.name): \(n.formatted()) email\(n == 1 ? "" : "s") to Trash in \(Text(timerInterval: .now...until, countsDown: true))")
                                 .monospacedDigit().lineLimit(1)
                         } else {
-                            Text("\(a.name): \(a.summary)" + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).lineLimit(1)
+                            Text(n > 0 ? "\(a.name): \(n.formatted()) next to move to Trash" : "\(a.name): \(a.summary)" + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).lineLimit(1)
                         }
                     }
                 }
@@ -683,6 +652,109 @@ extension View {
         } message: { _ in
             Text("Undo hasn't been used on this account yet, so the app asks first. Once Undo has worked, it stops asking.")
         }
+    }
+}
+
+/// How far the scan has got, in a line.
+struct ScanProgress: View {
+    @Environment(AppModel.self) private var app
+    let service: ReviewService
+    var body: some View { Text(progress).font(.callout).foregroundStyle(.secondary).monospacedDigit() }
+
+    private var progress: String {
+        let job = service.job.flatMap { $0.background && $0.running ? $0 : nil }
+        if job != nil, let f = app.modelDownload { return "Getting the on-device model ready, \(f.formatted(.percent.precision(.fractionLength(0))))" }
+        if let job, job.progress == nil, job.message != "Scanning" { return job.message }
+        guard let left = service.leftToScan else {
+            return job == nil ? "Scanning suggests what to delete. It changes nothing in your INBOX." : "Finding your emails"
+        }
+        if left == 0 { return "The whole INBOX has been scanned" }
+        var s = "\(left.formatted()) emails still to scan"
+        if job != nil, service.scanRate > 0 {
+            let time = Duration.seconds(Double(left) / service.scanRate)
+            s += ", about \(time.formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 1)))"
+        }
+        return s
+    }
+}
+
+/// What one account is doing now, small enough for the sidebar.
+struct WorkStatus: View {
+    @Environment(AppModel.self) private var app
+    let service: ReviewService
+    let named: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if named { Text(service.email).fontWeight(.medium).lineLimit(1).truncationMode(.middle) }
+            if let m = service.moving {
+                Text(m)
+                ProgressView().progressViewStyle(.linear)
+            } else if service.isCooling, let until = service.nextMove, until > .now {
+                Text("Deleting in \(Text(timerInterval: .now...until, countsDown: true))")
+                ProgressView(timerInterval: .now...until, countsDown: true) { EmptyView() } currentValueLabel: { EmptyView() }
+            }
+            if service.isBusy {
+                if let f = app.modelDownload {
+                    Text("Loading the on-device AI")
+                    ProgressView(value: f)
+                } else if service.job?.progress != nil, let left = service.leftToScan {
+                    Text("Scanned \(service.scannedNow.formatted()) of \((service.scannedNow + left).formatted())")
+                    ProgressView(value: Double(service.scannedNow), total: Double(max(1, service.scannedNow + left)))
+                } else {
+                    Text(service.job?.message == "Scanning" ? "Finding emails to scan" : service.job?.message ?? "").lineLimit(3)
+                    ProgressView().progressViewStyle(.linear)
+                }
+            }
+        }
+        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+    }
+}
+
+/// Pauses, resumes or starts scanning.
+struct ScanControls: View {
+    @Environment(AppModel.self) private var app
+    let service: ReviewService
+    var body: some View {
+        HStack(spacing: 12) {
+            if let job = service.job, job.background, job.running {
+                ProgressView().controlSize(.small)
+                Button("Pause Scanning") { service.stop() }.disabled(service.config.paused == true)
+            } else if !service.isBusy, service.unscanned != 0 {
+                if service.scansByItself {
+                    Button(service.unscanned == nil ? "Start Scanning" : "Resume Scanning") {
+                        app.attempt { try service.startScanning() }
+                    }
+                    .help("Runs in the background while you decide")
+                } else {
+                    Button("Scan \(min(service.config.batchSize, service.unscanned ?? .max).formatted())\(service.unscanned == nil ? "" : " More")") {
+                        app.attempt { try service.scanNextPage(service.config.batchSize) }
+                    }
+                    .help("Claude reads the emails nothing else can decide. Expect roughly $5 to $8 for 2,000.")
+                }
+            }
+        }
+    }
+}
+
+/// The scan on the Home page, until it's done.
+struct ScanStatus: View {
+    let service: ReviewService
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let left = service.leftToScan, left > 0 {
+                    let all = service.scannedNow + left
+                    Text("\(service.scannedNow.formatted()) of \(all.formatted()) emails scanned, newest first").font(.headline).monospacedDigit()
+                    ProgressView(value: Double(service.scannedNow), total: Double(all))
+                }
+                ScanProgress(service: service)
+            }
+            Spacer(minLength: 0)
+            ScanControls(service: service)
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
     }
 }
 
