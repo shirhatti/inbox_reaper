@@ -438,7 +438,7 @@ struct UndoBar: View {
                     if let e = a.error {
                         Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).lineLimit(2)
                     } else {
-                        Text("\(a.name): \(a.summary)").lineLimit(1)
+                        Text("\(a.name): \(a.summary)" + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).lineLimit(1)
                     }
                 }
                 Spacer()
@@ -466,7 +466,7 @@ struct DecidedView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(a.name).fontWeight(.medium).lineLimit(1)
-                    Text(a.summary).font(.callout).foregroundStyle(.secondary)
+                    Text(a.summary + (service.unsubscribeNote(a).map { ". \($0)" } ?? "")).font(.callout).foregroundStyle(.secondary)
                     if let e = a.error { Text(e).font(.callout).foregroundStyle(.red) }
                 }
                 Spacer()

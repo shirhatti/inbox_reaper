@@ -47,6 +47,8 @@ public struct Config: Codable, Sendable {
     public var batchSize = 2000
     /// You paused background scanning. Optional, as above.
     public var paused: Bool?
+    /// Unsubscribes from senders you delete unless false. Optional, as above.
+    public var autoUnsubscribe: Bool?
     public var keywords: [String] = []
     public var whitelist: [String] = []
     public var importantExtensions = [".pdf", ".doc", ".docx"]
@@ -81,6 +83,7 @@ public struct AccountFiles: Sendable {
     public var aiLabels: URL { root.appending(path: "ai-labels.jsonl") }
     public var history: URL { root.appending(path: "history.json") }
     public var senders: URL { root.appending(path: "senders.json") }
+    public var unsubscribed: URL { root.appending(path: "unsubscribed.jsonl") }
     public var rules: URL { root.appending(path: "rules.json") }
     public var appConfig: URL { root.appending(path: "mac-app.json") }
 

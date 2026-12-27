@@ -253,6 +253,7 @@ extension ReviewService {
             moving = "Moving \(uids.count.formatted()) to Trash"
             do { try await move(id, uids) } catch { try? edit(id) { $0.error = error.localizedDescription } }
             inFlight.subtract(uids)
+            unsubscribe(after: id)
         case .restore(let id):
             restoring = id
             moving = "Putting emails back"

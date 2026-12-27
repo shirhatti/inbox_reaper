@@ -26,6 +26,12 @@ You decide by sender, over everything scanned so far. Decisions are kept in
 Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
 confirms each delete until an undo has worked once on the account.
 
+Deleting a sender's emails also unsubscribes you, 10 seconds later, when the newest
+deleted email has a one-click link (RFC 8058): a fixed POST to that https link, with no
+cookies or redirects. Senders that also send mail worth keeping, and possible debt, safety
+or government notices, are left to you. Results are kept in `unsubscribed.jsonl` and shown
+under Unsubscribe, where it can be turned off. Undoing a delete later doesn't resubscribe you.
+
 With the on-device model, or none, the app scans by itself in batches of 500 until the
 INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With
 Claude it scans only when asked, because that costs money.

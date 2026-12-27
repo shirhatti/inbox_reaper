@@ -161,17 +161,34 @@ public struct UnsubscribeSender: Identifiable, Sendable {
     public var address: String
     public var count = 0
     public var links = Unsubscribe()
+    /// The one-click link of the newest email that has one, and that email.
+    var oneClick: (link: String, uid: String, date: Date)?
+    public internal(set) var state = UnsubscribeState.manual
+    public var canSend: Bool { oneClick != nil }
+    public var name: String {
+        let n = Addresses.parse(sender).name
+        return n.isEmpty ? address : n
+    }
     public var id: String { address }
+
+    static func key(_ sender: String) -> String {
+        let p = Addresses.parse(sender)
+        return [p.address, p.name, sender].first { !$0.isEmpty }!.stripped.lowercased()
+    }
 
     /// Senders with a usable link, most emails first.
     public static func list(_ rows: [ReportRow]) -> [UnsubscribeSender] {
         var out: [String: UnsubscribeSender] = [:]
         for r in rows {
-            let p = Addresses.parse(r.sender)
-            let key = [p.address, p.name, r.sender].first { !$0.isEmpty }!.stripped.lowercased()
+            let key = key(r.sender)
             var s = out[key] ?? UnsubscribeSender(sender: r.sender, address: key)
             s.count += 1
             if let u = r.unsubscribe {
+                if u.oneClick, let l = u.https.first(where: { Unsubscribe.kind($0) == "https" }),
+                    s.oneClick.map({ $0.date < r.date }) ?? true
+                {
+                    s.oneClick = (l, r.uid, r.date)
+                }
                 // Re-checked: rows are files on disk
                 for l in u.https where Unsubscribe.kind(l) == "https" && !s.links.https.contains(l) && s.links.https.count < 4 {
                     s.links.https.append(l)

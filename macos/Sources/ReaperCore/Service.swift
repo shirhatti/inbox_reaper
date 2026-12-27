@@ -45,6 +45,14 @@ public final class ReviewService {
     /// Emails waiting to be moved to Trash.
     @ObservationIgnored var inFlight: Set<String> = []
 
+    /// The latest unsubscribe result by address, and the ones under way.
+    var unsubscribed: [String: UnsubscribeResult] = [:]
+    var unsubscribing: Set<String> = []
+    @ObservationIgnored var leaving: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var unsubscriber: @Sendable (String) async -> String = { await OneClick.send($0) }
+    /// Time to undo a delete before its senders are told: that can't be taken back.
+    @ObservationIgnored var grace: Duration = .seconds(10)
+
     public private(set) var samples: [Sample] = []
     public private(set) var labels: [String: EmailLabel] = [:]
     public private(set) var combiner: Combiner?
@@ -100,6 +108,7 @@ public final class ReviewService {
             // As with the state: unreadable decisions stop here rather than start over
             book = try JSON.decoder.decode(SenderBook.self, from: d)
         }
+        for r in JSON.lines(UnsubscribeResult.self, at: files.unsubscribed) { unsubscribed[r.address] = r }
         for p in pages { load(p.id) }
         refresh()
     }
@@ -174,6 +183,7 @@ public final class ReviewService {
     public func wait() async {
         await task?.value
         await mover?.value
+        for t in leaving.values { await t.value }
     }
 
     private func check() throws {

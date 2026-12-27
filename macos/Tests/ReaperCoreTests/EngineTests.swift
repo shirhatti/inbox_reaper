@@ -346,6 +346,95 @@ private let mail: [Int: String] = [
         #expect(server.inbox.count == 6 && s.undoWorks)
     }
 
+    private final class Sent: @unchecked Sendable {
+        let lock = NSLock()
+        var links: [String] = []
+        var answer = "200"
+    }
+
+    /// Two senders with one-click links: four codes from the shop, one from a debt collector.
+    private func oneClick(_ sent: Sent, home: URL? = nil) async throws -> (FakeIMAP, ReviewService) {
+        let header = "\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nContent-Type"
+        var mail = mail.mapValues { $0.replacingOccurrences(of: "\r\nContent-Type", with: header) }
+        mail[15] = nil
+        mail[17] = message("Your login code", from: "Acme Debt <a@acme.example>").replacingOccurrences(of: "\r\nContent-Type", with: header)
+        let server = try await FakeIMAP(mail)
+        let s = try service(server, home: home)
+        s.grace = .zero
+        // Holds the server too, which a test may not
+        s.unsubscriber = { [server] link in withExtendedLifetime(server) { sent.lock.withLock { sent.links.append(link); return sent.answer } } }
+        try await scan(s)
+        return (server, s)
+    }
+    private func state(_ s: ReviewService, _ address: String) -> UnsubscribeState? {
+        s.unsubscribeSenders().first { $0.address == address }?.state
+    }
+
+    @Test func deletingUnsubscribesAndRemembersTheResult() async throws {
+        let (sent, home) = (Sent(), newHome())
+        let (server, s) = try await oneClick(sent, home: home)
+        #expect(sent.links.isEmpty)
+        try s.decide(shop, .suggested)
+        try s.decide("a@acme.example", .suggested)
+        await s.wait()
+        #expect(sent.links == ["https://shop.example/u"] && state(s, shop) == .done)
+        #expect(state(s, "a@acme.example") == .held("Could be a debt, safety or government notice"))
+        #expect(s.unsubscribeNote(s.actions[0]) == "Unsubscribed" && s.unsubscribeNote(s.actions[1]) == nil)
+        #expect(state(try service(server, home: home), shop) == .done)
+        // Held ones still go when you ask
+        s.unsubscribe(s.unsubscribeSenders().filter { $0.address == "a@acme.example" })
+        #expect(state(s, "a@acme.example") == .sending)
+        await s.wait()
+        #expect(sent.links.count == 2 && state(s, "a@acme.example") == .done)
+    }
+
+    @Test func undoOrTheSwitchPreventsUnsubscribing() async throws {
+        let sent = Sent()
+        let (server, s) = try await oneClick(sent)
+        s.grace = .milliseconds(600)
+        try s.decide(shop, .suggested)
+        while s.unsubscribing.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(server.trash.count == 4)
+        try s.undo(1)
+        await s.wait()
+        #expect(sent.links.isEmpty && s.unsubscribed.isEmpty && s.unsubscribing.isEmpty && server.inbox.count == 6)
+        s.unsubscribesByItself = false
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(sent.links.isEmpty && state(s, shop) == .ready)
+    }
+
+    @Test func failedUnsubscribeIsShownAndCanBeRetried() async throws {
+        let sent = Sent()
+        sent.answer = "403"
+        let (_, s) = try await oneClick(sent)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(state(s, shop) == .failed("Their website refused. Try their page."))
+        #expect(s.unsubscribeNote(s.actions[0]) == "Couldn't unsubscribe")
+        sent.answer = "202"
+        s.unsubscribe(s.unsubscribeSenders())
+        await s.wait()
+        #expect(state(s, shop) == .done)
+    }
+
+    @Test func sendersWithOtherMailAreHeldBack() async throws {
+        let sent = Sent()
+        let (_, s) = try await oneClick(sent)
+        try s.decide(shop, .suggested, picked: ["11", "13"])  // two stay
+        await s.wait()
+        #expect(sent.links.isEmpty && state(s, shop) == .held("Also sends mail worth keeping"))
+    }
+
+    @Test func oneClickNeverReachesThisMacOrItsNetwork() async {
+        for link in ["https://127.0.0.1/u", "https://localhost/u", "https://192.168.1.1/u", "https://10.0.0.1/u",
+            "https://169.254.169.254/u", "https://[::1]/u", "https://[::ffff:10.0.0.1]/u", "https://[fd00::1]/u"] {
+            #expect(await OneClick.send(link) == "blocked: not a public address", "\(link)")
+        }
+        #expect(await OneClick.send("http://shop.example/u") == "bad link")
+        #expect(OneClick.isPublic("8.8.8.8") == true && OneClick.isPublic("2606:4700:4700::1111") == true)
+    }
+
     struct Fixed: LocalClassifier {
         var verdict: Verdict?
         var loads = true

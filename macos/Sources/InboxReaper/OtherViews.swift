@@ -6,22 +6,54 @@ struct UnsubscribeView: View {
     let service: ReviewService
     @State private var senders: [UnsubscribeSender] = []
 
+    private struct Group: Identifiable {
+        var title: String
+        var note: String
+        var senders: [UnsubscribeSender]
+        var id: String { title }
+    }
+
+    private var groups: [Group] {
+        func pick(_ title: String, _ note: String = "", _ belongs: (UnsubscribeState) -> Bool) -> Group {
+            Group(title: title, note: note, senders: senders.filter { belongs($0.state) })
+        }
+        return [
+            pick("Unsubscribing") { $0 == .sending },
+            pick("Didn't work") { if case .failed = $0 { true } else { false } },
+            pick("Not unsubscribed yet") { $0 == .ready },
+            pick("Held back", "You might miss other mail from these senders, so the app leaves them to you.") {
+                if case .held = $0 { true } else { false }
+            },
+            pick("Unsubscribed", "It can take a few days for emails to stop.") { $0 == .done },
+            pick("Can't be done automatically", "These senders need you to use their web page or send an email.") { $0 == .manual },
+        ].filter { !$0.senders.isEmpty }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            Text("Senders of emails you deleted, most emails first. Links open only when you click them. Unsubscribe only from senders you recognize.")
-                .font(.callout).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+        @Bindable var service = service
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Unsubscribe automatically when I delete a sender's emails", isOn: $service.unsubscribesByItself)
+                Text("Undo within 10 seconds of the delete to stay subscribed. After that, Undo only brings the emails back.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
             Divider()
-            List(senders) { s in
-                HStack {
-                    Text(s.count.formatted()).monospacedDigit().fontWeight(.semibold).frame(minWidth: 34, alignment: .trailing)
-                    Text(s.sender).lineLimit(1)
-                    Spacer()
-                    ForEach(s.links.https.prefix(1), id: \.self) { link($0, "Unsubscribe Page") }
-                    if s.links.https.isEmpty { ForEach(s.links.mailto.prefix(1), id: \.self) { link($0, "Unsubscribe Email") } }
+            List(groups) { g in
+                Section {
+                    ForEach(g.senders) { row($0) }
+                } header: {
+                    HStack {
+                        Text("\(g.title) (\(g.senders.count.formatted()))")
+                        Spacer()
+                        if g.senders[0].state == .ready, g.senders.count > 1 {
+                            Button("Unsubscribe All") { service.unsubscribe(g.senders) }
+                        }
+                    }
+                } footer: {
+                    if !g.note.isEmpty { Text(g.note).font(.callout).foregroundStyle(.secondary) }
                 }
-                .padding(.vertical, 2)
             }
             .overlay {
                 if senders.isEmpty {
@@ -30,13 +62,59 @@ struct UnsubscribeView: View {
             }
         }
         .navigationTitle("Unsubscribe")
-        .task(id: service.actions.map(\.moved.count).reduce(0, +)) {
-            senders = UnsubscribeSender.list(service.pages.flatMap { service.rows($0.id, "deleted.jsonl").filter(\.isDelete) })
+        .task(id: service.unsubscribeVersion) { senders = service.unsubscribeSenders() }
+    }
+
+    private func row(_ s: UnsubscribeSender) -> some View {
+        HStack(spacing: 10) {
+            icon(s.state).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(s.name).lineLimit(1)
+                Text(detail(s)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .help(s.address)
+            Spacer()
+            switch s.state {
+            case .sending, .done: EmptyView()
+            case .ready, .held: Button("Unsubscribe") { service.unsubscribe([s]) }
+            case .failed:
+                if s.canSend { Button("Try Again") { service.unsubscribe([s]) } }
+                page(s)
+            case .manual: page(s)
+            }
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            if s.state != .done, s.state != .sending {
+                Button("Mark as Unsubscribed") { service.markUnsubscribed(s) }
+            }
         }
     }
 
-    @ViewBuilder private func link(_ s: String, _ title: String) -> some View {
-        if let url = URL(string: s) { Link(title, destination: url).help(s) }
+    private func detail(_ s: UnsubscribeSender) -> String {
+        switch s.state {
+        case .failed(let why), .held(let why): why
+        case .sending: "Unsubscribing…"
+        default: s.address
+        }
+    }
+
+    @ViewBuilder private func icon(_ state: UnsubscribeState) -> some View {
+        switch state {
+        case .sending: ProgressView().controlSize(.small)
+        case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Unsubscribed")
+        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).accessibilityLabel("Didn't work")
+        case .held: Image(systemName: "hand.raised.fill").foregroundStyle(.orange).accessibilityLabel("Held back")
+        case .ready, .manual: Image(systemName: "envelope").foregroundStyle(.secondary).accessibilityLabel("Not unsubscribed")
+        }
+    }
+
+    @ViewBuilder private func page(_ s: UnsubscribeSender) -> some View {
+        if let l = s.links.https.first, let url = URL(string: l) {
+            Link("Open Page", destination: url).help(l)
+        } else if let l = s.links.mailto.first, let url = URL(string: l) {
+            Link("Write Email", destination: url).help(l)
+        }
     }
 }
 
