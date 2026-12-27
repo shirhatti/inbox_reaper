@@ -76,9 +76,11 @@ enum Prompts {
 
         """
 
-    /// The on-device model reads this much of the body. On 123 labelled emails
-    /// 500 did as well as 2,000, in 0.53 s an email rather than 0.91.
-    static let localBody = 500
+    /// The on-device model reads this much of the body: none. It gets the
+    /// subject, and the checks' summary of the whole email. On 300 labelled
+    /// emails that found 181 of 227 deletes with 10 wrong; 500 characters
+    /// found 159 with 9 wrong and took twice as long.
+    static let localBody = 0
 
     private static let ask =
         "Answer with the category, how long this kind of email stays useful (minutes, days or forever), whether it is marketing, whether to delete it today, and your confidence in that delete/keep decision."

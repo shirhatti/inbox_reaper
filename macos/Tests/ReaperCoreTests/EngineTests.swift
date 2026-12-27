@@ -924,6 +924,15 @@ private let mail: [Int: String] = [
         #expect(AILabel.examples(url, excluding: []).count == 1)
     }
 
+    @Test func onlyClaudeReadsTheBody() {
+        let e = Email(uid: "1", raw: Data(message("Weekend offer", body: "zebra crossing").utf8))
+        func prompt(local: Bool) -> String {
+            Prompts.messages(e, signals: "has an unsubscribe link", owner: "", local: local).map(\.content).joined()
+        }
+        #expect(prompt(local: false).contains("zebra") && !prompt(local: true).contains("zebra"))
+        #expect(prompt(local: true).contains("Weekend offer") && prompt(local: true).contains("has an unsubscribe link"))
+    }
+
     @Test func samplesRecentEmailsReadOnly() async throws {
         let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...60).map { ($0, message("Sale \($0)")) }))
         let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

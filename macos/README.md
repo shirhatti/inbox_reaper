@@ -64,11 +64,17 @@ or government notices, are left to you. Results are kept in `unsubscribed.jsonl`
 under Unsubscribe. Settings turns it off. After you open
 a sender's own page, its row stays highlighted until you mark it done. Undoing a delete later doesn't resubscribe you.
 
+The on-device model reads the sender, the subject and a summary of the automated checks, which look at
+the whole email. Claude reads the body too. Once an account has 1,000 on-device answers, a small scorer
+trained on them decides the clear cases without the model (`fast-path.json` in the account's folder);
+one in ten of those still goes to the model as a check.
+
 With the on-device model, or none, the app scans by itself, newest first, in batches of 500 until the
 INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With
 Claude it scans only when asked, because that costs money.
 
-There's no screen for labelling or training now. The engine still has both.
+There's no screen for labelling or training now; the engine still has both. Training > Save 300 Recent
+Emails to Label writes a random pick, weighted to newer mail, to `training/samples.jsonl`.
 `Similarity.swift` compares emails by their words. It can
 adjust the on-device model's answers, which is off (`similarity` in `mac-app.json`)
 until it's shown to help on new labels:
