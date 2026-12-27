@@ -40,19 +40,21 @@ struct UnsubscribeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             Divider()
-            List(groups) { g in
-                Section {
-                    ForEach(g.senders) { row($0) }
-                } header: {
+            // Headings are rows: a pinned one can go stale, and name the wrong result
+            List {
+                ForEach(groups) { g in
                     HStack {
-                        Text("\(g.title) (\(g.senders.count.formatted()))")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(g.title) (\(g.senders.count.formatted()))").font(.headline)
+                            if !g.note.isEmpty { Text(g.note).font(.callout).foregroundStyle(.secondary) }
+                        }
                         Spacer()
                         if g.senders[0].state == .ready, g.senders.count > 1 {
                             Button("Unsubscribe All") { service.unsubscribe(g.senders) }
                         }
                     }
-                } footer: {
-                    if !g.note.isEmpty { Text(g.note).font(.callout).foregroundStyle(.secondary) }
+                    .padding(.top, 10)
+                    ForEach(g.senders) { row($0) }
                 }
             }
             .overlay {
