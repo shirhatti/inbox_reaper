@@ -82,13 +82,15 @@ struct HomeView: View {
             headline(rate)
             chart(rate, Array(rate.days.suffix(span.days)), preview: d.waitingPerDay >= 0.1)
                 .frame(height: 270)
-        } else if service.unscanned != 0 {
+        } else if service.loadingStorage, service.storage == nil {
+            ProgressView("Counting your emails").frame(maxWidth: .infinity).frame(height: 300)
+        } else if rate == nil, service.unscanned != 0 {
             ContentUnavailableView {
-                Label(service.isBusy ? "Scanning your newest emails" : "Not scanned yet", systemImage: "chart.xyaxis.line")
+                Label("No graph yet", systemImage: "chart.xyaxis.line")
             } description: {
-                Text("Your graph appears once two weeks of mail have been scanned, and grows from there.")
+                Text("Couldn't get your emails' dates from the mail server.")
             } actions: {
-                Button(service.isBusy ? "Decide While It Scans" : "Go to Senders") { app.show(.senders) }
+                Button("Try Again") { Task { await service.loadStorage() } }
             }
             .frame(maxWidth: .infinity).frame(height: 300)
         } else if rate != nil {

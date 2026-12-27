@@ -28,8 +28,9 @@ confirms each delete until an undo has worked once on the account.
 
 Home charts how many emails arrive a day and how many reach the inbox (7-day averages),
 over a short list of tasks: stop mail you already decided on, decide the ten loudest
-senders, clear old clutter, and free up storage. Sizes come from standard IMAP
-(`RFC822.SIZE`, and `QUOTA` where the server has it). Space is only freed once Trash is
+senders, clear old clutter, and free up storage. The graph uses
+the server's arrival dates (`INTERNALDATE`), so it needs no scan. Sizes also come from
+standard IMAP (`RFC822.SIZE`, and `QUOTA` where the server has it). Space is only freed once Trash is
 emptied. The biggest emails include archived ones, found by the server's special-use
 folders (RFC 6154). Sent mail is left out: anything also in Sent, from the account
 itself, or without a Message-ID is skipped. Undo returns an email to its own folder.

@@ -479,6 +479,11 @@ extension ReviewService {
                 try editLines(page, "deleted.jsonl") { names[$0.uid] == nil ? $0 : nil }
                 try edit(id) { $0.moved.removeAll { names[$0.uid] != nil && $0.page == page } }
                 back.formUnion(names.values)
+                for (old, new) in names {
+                    let (date, size) = (storage?.dates.removeValue(forKey: old), storage?.sizes.removeValue(forKey: old))
+                    if let date { storage?.dates[new] = date }
+                    if let size { storage?.sizes[new] = size }
+                }
                 book.returned = (book.returned ?? []).union(names.values)
                 load(page)
                 countDeleted(page)

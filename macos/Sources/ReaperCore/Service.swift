@@ -46,7 +46,7 @@ public final class ReviewService {
     @ObservationIgnored var inFlight: Set<String> = []
 
     public internal(set) var storage: Storage?
-    @ObservationIgnored var loadingStorage = false
+    public internal(set) var loadingStorage = false
 
     /// The latest unsubscribe result by address, and the ones under way.
     var unsubscribed: [String: UnsubscribeResult] = [:]
@@ -147,9 +147,6 @@ public final class ReviewService {
     private var latest: Batch? { pages.filter { $0.size > 0 }.max { $0.id < $1.id } }
     /// Emails the latest page left (nil before the first scan).
     public var unscanned: Int? { latest?.remainingAfter }
-    /// The latest finished page with nothing newer left out: everything from its
-    /// oldest email on has been scanned.
-    var frontier: Batch? { pages.filter { $0.newestFirst == true && $0.size > 0 && $0.status != .dryRun }.max { $0.id < $1.id } }
     public var isScanningNewPage: Bool { state.batches.contains { $0.status == .dryRun } }
     func save() throws {
         try FileManager.default.createDirectory(at: files.review, withIntermediateDirectories: true)
@@ -354,7 +351,6 @@ public final class ReviewService {
                 $0.size = uids.count
                 $0.uidvalidity = validity
                 $0.remainingAfter = left.count - uids.count
-                $0.newestFirst = true
             }
             report { $0.message = "Scanning \(uids.count.formatted()) emails" }
             let progress = try await scan(

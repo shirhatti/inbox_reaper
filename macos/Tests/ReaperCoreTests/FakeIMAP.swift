@@ -11,6 +11,7 @@ final class FakeIMAP: @unchecked Sendable {
     var move = true
     var archive: [Int: String] = [:]  // everything, as in Gmail's All Mail; none hides the folder
     var sent: [Int: String] = [:]
+    var received: [Int: String] = [:]  // INTERNALDATE by UID
     var structures: [Int: String] = [:]  // BODYSTRUCTURE by UID in the archive
     private var current: [Int: String] { folder == "All" ? archive : folder == "Sent" ? sent : folder == "Trash" ? trash : inbox }
     private var folder = "INBOX"
@@ -99,6 +100,9 @@ final class FakeIMAP: @unchecked Sendable {
         if rest.hasPrefix("GETQUOTAROOT") { return "* QUOTAROOT \"INBOX\" \"\"\r\n* QUOTA \"\" (STORAGE 14000000 15728640)\r\n" + ok }
         if rest.hasSuffix("(UID RFC822.SIZE)") {
             return current.keys.sorted().map { "* 1 FETCH (UID \($0) RFC822.SIZE \(current[$0]!.utf8.count))\r\n" }.joined() + ok
+        }
+        if rest.hasSuffix("(UID INTERNALDATE RFC822.SIZE)") {
+            return current.keys.sorted().map { "* 1 FETCH (UID \($0) INTERNALDATE \"\(received[$0] ?? " 6-Jan-2020 10:00:00 +0000")\" RFC822.SIZE \(current[$0]!.utf8.count))\r\n" }.joined() + ok
         }
         if rest.hasSuffix("(UID BODYSTRUCTURE)") {
             return uids(w[3]).filter { current[$0] != nil }.map { "* 1 FETCH (UID \($0) BODYSTRUCTURE (\(structures[$0] ?? "\"text\" \"plain\"")))\r\n" }.joined() + ok

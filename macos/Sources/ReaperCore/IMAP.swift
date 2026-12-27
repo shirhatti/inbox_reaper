@@ -150,6 +150,7 @@ final class IMAPConnection: @unchecked Sendable {
     }
 
     private func more() async throws {
+        if buffer.startIndex != 0 { buffer = Data(buffer) }
         let chunk: Data = try await withCheckedThrowingContinuation { c in
             connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { data, _, _, error in
                 if let data, !data.isEmpty {
@@ -169,7 +170,7 @@ final class IMAPConnection: @unchecked Sendable {
                 var l = buffer[buffer.startIndex..<nl]
                 if l.last == 0x0D { l.removeLast() }
                 let s = String(decoding: l, as: UTF8.self)
-                buffer = Data(buffer[(nl + 1)...])
+                buffer = buffer[(nl + 1)...]  // no copy: a big folder is many short lines
                 return s
             }
             searched = buffer.count
@@ -308,15 +309,34 @@ public actor Mailbox {
     static let size = Rx(#"\bRFC822\.SIZE (\d+)"#, ignoreCase: true)
     private static let quota = Rx(#"^\* QUOTA .*\bSTORAGE (\d+) (\d+)"#, ignoreCase: true)
 
-    /// Bytes of every INBOX email by UID. Standard IMAP; reads no message.
-    func sizes() async throws -> [String: Int] {
+    /// Bytes of every INBOX email by UID, and when the server got it. One
+    /// standard request for the whole folder; reads no message.
+    func overview() async throws -> (sizes: [String: Int], dates: [String: Date]) {
         try await exclusive("EXAMINE") { c in
-            var out: [String: Int] = [:]
-            for r in try await c.command("UID FETCH 1:* (UID RFC822.SIZE)") {
-                if let uid = Self.uid.groups(r.text)?[1], let n = Self.size.groups(r.text).flatMap({ Int($0[1]) }) { out[uid] = n }
+            var sizes: [String: Int] = [:]
+            var dates: [String: Date] = [:]
+            for r in try await c.command("UID FETCH 1:* (UID INTERNALDATE RFC822.SIZE)") {
+                guard let uid = Self.uid.groups(r.text)?[1] else { continue }
+                if let n = Self.size.groups(r.text).flatMap({ Int($0[1]) }) { sizes[uid] = n }
+                dates[uid] = Self.received(r.text)
             }
-            return out
+            return (sizes, dates)
         }
+    }
+
+    private static let internalDate = Rx(#"INTERNALDATE "\s*(\d+)-(\w{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)""#, ignoreCase: true)
+    private static let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+    /// By hand: a date formatter takes far longer over 100,000 emails.
+    static func received(_ line: String) -> Date? {
+        guard let g = internalDate.groups(line), let month = months.firstIndex(of: g[2].lowercased()) else { return nil }
+        let n = [1, 3, 4, 5, 6, 8, 9].map { Int(g[$0]) ?? 0 }
+        // Days since 1970, counting years from March
+        let m = (month + 10) % 12
+        let y = n[1] - (month < 2 ? 1 : 0)
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + n[0] - 1 - 719_468
+        let offset = (n[5] * 60 + n[6]) * 60 * (g[7] == "-" ? -1 : 1)
+        return Date(timeIntervalSince1970: Double(days * 86400 + n[2] * 3600 + n[3] * 60 + n[4] - offset))
     }
 
     /// The account's storage in bytes, or nil if the server doesn't offer the

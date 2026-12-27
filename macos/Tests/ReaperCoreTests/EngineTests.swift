@@ -195,7 +195,7 @@ private let mail: [Int: String] = [
 
     @Test func readsSizesAndStorage() async throws {
         let server = try await FakeIMAP(mail)
-        #expect(try await server.mailbox.sizes() == Dictionary(uniqueKeysWithValues: mail.map { ("\($0)", $1.utf8.count) }))
+        #expect(try await server.mailbox.overview().sizes == Dictionary(uniqueKeysWithValues: mail.map { ("\($0)", $1.utf8.count) }))
         let q = try await server.mailbox.quota()
         #expect(q?.used == 14_000_000 * 1024 && q?.limit == 15 << 30)
     }
@@ -268,31 +268,49 @@ private let mail: [Int: String] = [
     }
 
     @Test func scansNewestFirstAroundOlderPages() async throws {
-        let day = { (n: Int) in "Date: " + (Date() - Double(n) * 86400).formatted(.verbatim("\(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) 12:00:00 +0000", locale: .init(identifier: "en_US_POSIX"), timeZone: .gmt, calendar: .init(identifier: .gregorian))) }
-        // Two a day for 40 days, UID 100 the newest
-        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (21...100).map { u in
-            (u, "From: S <s@s.example>\r\nSubject: Notes\r\n\(day((101 - u) / 2 + 1))\r\n\r\nHi")
-        }))
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (21...100).map { ($0, message("Notes")) }))
         let s = try service(server)
         // A page from when scans ran oldest first
         s.state.batches = [Batch(id: 1, firstUID: 21, lastUID: 30, size: 10, status: .done)]
         s.state.batches[0].remainingAfter = 70
-        #expect(await s.incomingRate() == nil)
         try await scan(s, 10)
         #expect(s.pages.map(\.firstUID) == [21, 91] && s.pages.map(\.lastUID) == [30, 100] && s.unscanned == 60)
         #expect(server.seen("UID FETCH").first?.contains("FETCH 100,99,") == true)
-        #expect(await s.incomingRate() == nil)  // under a week: nothing to draw
         server.inbox[101] = message("New")
         try await scan(s, 41)
         #expect(s.pages.map(\.firstUID) == [21, 51, 91] && s.unscanned == 20)
-        let rate = try #require(await s.incomingRate())
-        #expect(rate.from != nil && rate.days.allSatisfy { $0.date > rate.from! } && rate.days.count >= 8)
-        #expect(rate.days.last!.arrivedAverage > 1.5)
         try await scan(s, 100)
         #expect(s.unscanned == 0 && s.scanned == 81 && s.pages.map(\.size).reduce(0, +) == 81)
-        #expect(await s.incomingRate()?.from == nil)
-        await #expect(throws: Never.self) { try await self.scan(s, 5) }
+        try await scan(s, 5)
         #expect(s.scanned == 81)  // nothing is scanned twice
+    }
+
+    @Test func graphNeedsNoScan() async throws {
+        #expect(Mailbox.received(#"* 1 FETCH (UID 5 INTERNALDATE " 1-Mar-2024 00:30:05 +0130")"#) == ISO8601DateFormatter().date(from: "2024-02-29T23:00:05Z"))
+        #expect(Mailbox.received(#"INTERNALDATE "31-Dec-1999 23:59:59 -0800""#) == ISO8601DateFormatter().date(from: "2000-01-01T07:59:59Z"))
+        #expect(Mailbox.received("UID 5") == nil)
+        let server = try await FakeIMAP(mail)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "dd-MMM-yyyy HH:mm:ss Z"
+        for (i, u) in mail.keys.sorted().enumerated() { server.received[u] = f.string(from: Date() - Double(20 - 3 * i) * 86400) }
+        let s = try service(server)
+        #expect(await s.incomingRate() == nil)
+        await s.loadStorage()
+        func sums() async throws -> [Int] {
+            let days = try #require(await s.incomingRate()).days
+            return [days.reduce(0) { $0 + $1.arrived }, days.reduce(0) { $0 + $1.stayed }, days.reduce(0) { $0 + $1.decided }]
+        }
+        #expect(try await sums() == [4, 4, 4])  // the first 6 days only feed the average
+        #expect(s.pages.isEmpty && server.seen("BODY").isEmpty)
+        // Deleted emails still arrived, and undone ones aren't counted twice
+        try await scan(s)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        #expect(try await sums() == [4, 1, 1])
+        try s.undo(1)
+        await s.wait()
+        #expect(try await sums() == [4, 4, 4])
     }
 
     @Test func waitsBeforeTouchingTheServer() async throws {

@@ -4,6 +4,8 @@ import Foundation
 public struct Storage: Sendable {
     /// Bytes of each INBOX email by UID.
     var sizes: [String: Int]
+    /// When the server got each, by UID.
+    var dates: [String: Date] = [:]
     /// Big archived emails, once listed.
     var archive: Archive?
     /// Why archived emails aren't listed yet, or at all.
@@ -64,16 +66,19 @@ extension ReviewService {
     public func size(_ items: [ReviewItem]) -> Int { items.reduce(0) { $0 + (size($1) ?? 0) } }
     public func size(_ item: ReviewItem) -> Int? { item.isArchived ? storage?.archive?.sizes[item.id] : storage?.sizes[item.id] }
 
-    /// Asks the server for sizes once. Reads no email.
+    /// Asks the server for sizes and dates once. Reads no email.
     public func loadStorage() async {
         guard storage == nil, !loadingStorage else { return }
         loadingStorage = true
         defer { loadingStorage = false }
         guard let box = try? connect() else { return }
         defer { Task { await box.close() } }
-        guard let sizes = try? await box.sizes(), !sizes.isEmpty else { return }
-        let quota = try? await box.quota()
-        storage = Storage(sizes: sizes, used: quota?.used, limit: quota?.limit)
+        guard let all = try? await box.overview(), !all.sizes.isEmpty else { return }
+        storage = Storage(sizes: all.sizes, dates: all.dates)  // enough for the graph
+        if let quota = try? await box.quota() {
+            storage?.used = quota.used
+            storage?.limit = quota.limit
+        }
         refresh()
         await loadArchive(box)
     }

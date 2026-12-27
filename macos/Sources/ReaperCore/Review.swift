@@ -21,8 +21,6 @@ public struct Batch: Codable, Sendable, Identifiable, Equatable {
     public var inboxAfter: Int?
     public var remainingAfter: Int?
     public var prefetched = false
-    /// Set when nothing newer was left out. Pages from before scans ran newest first lack it.
-    public var newestFirst: Bool?
     public var error: String?
     public var cost: Double?
 
@@ -33,7 +31,6 @@ public struct Batch: Codable, Sendable, Identifiable, Equatable {
         case createdAt = "created_at"
         case finishedAt = "finished_at"
         case inboxAfter = "inbox_after"
-        case newestFirst = "newest_first"
         case remainingAfter = "remaining_after"
     }
 
