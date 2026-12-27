@@ -78,13 +78,18 @@ public final class ReviewService {
 
     /// Small, so suggestions keep arriving and stopping loses little.
     @ObservationIgnored var chunk = 500
-    /// Waits after a lost connection, the last one repeating.
-    /// A move the server refused for now is tried again after these.
     /// Clutter you chose to delete that hasn't been queued yet.
     public internal(set) var clearing: [String] = []
+    /// What has been queued of it since you chose, and all that was in Trash after the last part.
+    @ObservationIgnored var clearingTried: Set<String> = []
+    @ObservationIgnored var clearingTrashed = 0
     @ObservationIgnored var clearingFailures = 0
     @ObservationIgnored var clearingPause: Task<Void, Never>?
+    /// Which emails deserve a look, by UID.
+    @ObservationIgnored var looks: [String: Bool] = [:]
+    /// A move the server refused for now is tried again after these.
     @ObservationIgnored var moveDelays: [Duration] = [.seconds(30), .seconds(60), .seconds(120), .seconds(300)]
+    /// Waits after a lost connection, the last one repeating.
     @ObservationIgnored var retryDelays: [Duration] = [.seconds(60), .seconds(300), .seconds(900)]
     /// Emails a second lately, for time estimates.
     public private(set) var scanRate = 0.0

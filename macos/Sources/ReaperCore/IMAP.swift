@@ -248,6 +248,18 @@ public actor Mailbox {
         self.onWait = onWait
     }
 
+    /// Runs `body` again after each of these waits while the server has trouble.
+    /// For reading only: a single FETCH isn't retried, as one bad email can fail it.
+    nonisolated func patiently<T: Sendable>(_ delays: [Duration], _ body: (Mailbox) async throws -> T) async throws -> T {
+        for delay in delays {
+            do { return try await body(self) } catch let e as IMAPError where e.temporary == .fault {
+                await onWait?(delay)
+                try await Task.sleep(for: delay)
+            }
+        }
+        return try await body(self)
+    }
+
     public func close() {
         connection?.close()
         connection = nil

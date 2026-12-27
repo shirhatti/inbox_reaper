@@ -58,8 +58,16 @@ extension ReviewService {
         var seen: Set<String> = []
         // The same rule as the ticks on the Senders page
         return (board.notices + board.stopped.filter { $0.tier == .low }).filter {
-            !$0.deservesALook && book.returned?.contains($0.id) != true && seen.insert($0.id).inserted
+            !deservesALook($0) && book.returned?.contains($0.id) != true && seen.insert($0.id).inserted
         }
+    }
+
+    /// Checking tens of thousands takes seconds, and Home asks at every change.
+    private func deservesALook(_ item: ReviewItem) -> Bool {
+        if let known = looks[item.id] { return known }
+        let look = item.deservesALook
+        looks[item.id] = look
+        return look
     }
 
     /// Emails in each part of the clutter, which can be undone on its own.
@@ -67,6 +75,9 @@ extension ReviewService {
 
     /// Deletes the old clutter there is now, a part at a time. Unsubscribes from nothing.
     public func clearClutter() throws {
+        stopClearing()
+        clearingTrashed = trashed
+        clearingFailures = 0
         clearing = clutter.map(\.id)
         try clearMore(wait: true)
     }
@@ -74,6 +85,7 @@ extension ReviewService {
     /// The part being moved is finished; the rest stays.
     public func stopClearing() {
         clearing = []
+        clearingTried = []
         clearingPause?.cancel()
     }
 
@@ -85,18 +97,28 @@ extension ReviewService {
             // Decided or gone meanwhile: no longer clutter
             let items = clutter.filter { part.contains($0.id) }
             if items.isEmpty { continue }
+            clearingTried.formUnion(part)
             return try decideOld("Old clutter", items, items, part, wait: wait)
         }
     }
 
     /// The next part, or after trouble with the mail server, a while later. What
-    /// failed isn't tried again by itself.
+    /// failed goes last. Gives up once nothing has moved ten times in a row.
     func clearAfter(_ moved: Bool) {
+        if moved, clearing.isEmpty { return }
+        if !moved {
+            let left = clutter.map(\.id).filter(clearingTried.contains)
+            clearingTried.subtract(left)
+            clearing += left
+        }
         guard !clearing.isEmpty else { return }
-        clearingFailures = moved ? 0 : clearingFailures + 1
-        guard clearingFailures > 0 else { return attemptClearing() }
+        let progress = moved || trashed > clearingTrashed
+        clearingTrashed = trashed
+        clearingFailures = progress ? 0 : clearingFailures + 1
+        guard !moved else { return attemptClearing() }
         guard clearingFailures < 10 else { return stopClearing() }
-        let delay = retryDelays.last ?? .seconds(900)
+        clearingPause?.cancel()
+        let delay = (progress ? retryDelays.first : retryDelays.last) ?? .seconds(900)
         clearingPause = Task {
             do { try await Task.sleep(for: delay) } catch { return }
             attemptClearing()

@@ -302,6 +302,40 @@ private let mail: [Int: String] = [
         #expect(server.trash.count == 700 && server.inbox.values.contains { $0.contains("pacbell") } && s.unsubscribed.isEmpty)
     }
 
+    @Test func clearingOutlastsServerTrouble() async throws {
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...620).map { ($0, message("Your verification code")) }))
+        server.moveBatch = 10
+        let s = try service(server)
+        s.stoppedAfter = 365 * 86400
+        s.moveDelays = [.milliseconds(5)]
+        s.retryDelays = [.milliseconds(5)]
+        try await scan(s, 620)
+        // Down for a moment, within a part: the part carries on
+        server.trouble = ["UID FETCH": 11]
+        try s.clearClutter()
+        await s.wait()
+        while !s.clearing.isEmpty || !server.inbox.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        await s.wait()
+        #expect(server.trash.count == 620 && s.actions.count == 2 && s.actions.allSatisfy { $0.error == nil })
+    }
+
+    @Test func clearingTriesWhatFailedAgainThenGivesUp() async throws {
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...620).map { ($0, message("Your verification code")) }))
+        server.moveBatch = 10
+        let s = try service(server)
+        s.stoppedAfter = 365 * 86400
+        s.moveDelays = []
+        s.retryDelays = [.milliseconds(5)]
+        try await scan(s, 620)
+        server.unreadable = [7]
+        server.trouble = ["UID FETCH": 40]  // several parts fail outright
+        try s.clearClutter()
+        while !s.clearing.isEmpty || s.moving != nil || !s.ops.isEmpty || server.inbox.count > 1 || s.clearingFailures < 10 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(Array(server.inbox.keys) == [7] && server.trash.count == 619 && s.clearingTried.isEmpty)
+    }
+
     @Test func unreadableDatesUseTheArrivalDate() async throws {
         let undated = message("Notes").replacingOccurrences(of: "Mon, 6 Jan 2020 10:00:00 +0000", with: "soon")
         let future = message("Notes").replacingOccurrences(of: "6 Jan 2020", with: "6 Jan 2090")

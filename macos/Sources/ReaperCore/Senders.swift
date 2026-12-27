@@ -97,7 +97,10 @@ extension ReviewService {
     /// Reads a page's emails that haven't been deleted.
     func load(_ page: Int) {
         let gone = Set(rows(page, "deleted.jsonl").map(\.uid))
-        for i in ReviewItem.build(rows(page).filter { !gone.contains($0.uid) }, page: page) { items[i.id] = i }
+        for i in ReviewItem.build(rows(page).filter { !gone.contains($0.uid) }, page: page) {
+            items[i.id] = i
+            looks[i.id] = nil
+        }
     }
 
     private var handled: Set<String> {
@@ -382,7 +385,7 @@ extension ReviewService {
                 Task { @MainActor [weak self] in
                     guard let self, self.moving != nil else { return }
                     let time = (Date() + TimeInterval(delay.components.seconds)).formatted(date: .omitted, time: .shortened)
-                    self.moving = "The mail server asked us to slow down. Carrying on at \(time)"
+                    self.moving = "The mail server asked us to slow down or is having trouble. Carrying on at \(time)"
                 }
             }
         }
@@ -466,6 +469,13 @@ extension ReviewService {
         for all in batches {
             done += all.count
             if let last = lastBatch { try await Task.sleep(until: last + box.server.moveGap, clock: .continuous) }
+            let raw = try await box.patiently(all.count > 1 ? moveDelays : []) { box in
+                var raw: [String: Data] = [:]
+                for j in stride(from: 0, to: all.count, by: Mailbox.fetchBatch) {
+                    raw.merge(try await box.fetch(all[j..<min(j + Mailbox.fetchBatch, all.count)].map(\.id))) { a, _ in a }
+                }
+                return raw
+            }
             // Undone while waiting: stays where it is
             let undone = all.filter { isRestoring(owner[$0.id]!) }
             if !undone.isEmpty {
@@ -474,11 +484,6 @@ extension ReviewService {
             }
             let chunk = all.filter { !isRestoring(owner[$0.id]!) }
             if chunk.isEmpty { continue }
-            var raw: [String: Data] = [:]
-            for j in stride(from: 0, to: chunk.count, by: Mailbox.fetchBatch) {
-                let part = chunk[j..<min(j + Mailbox.fetchBatch, chunk.count)]
-                raw.merge(try await box.fetch(part.map(\.id))) { a, _ in a }
-            }
             // The server didn't hand these over: not checked, so not moved, but not held back for good
             let missing = Set(chunk.map(\.id)).subtracting(raw.keys)
             unread.formUnion(missing)
