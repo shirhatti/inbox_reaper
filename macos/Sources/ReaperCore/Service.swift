@@ -51,6 +51,8 @@ public final class ReviewService {
     @ObservationIgnored var leaving: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var unsubscriber: @Sendable (String) async -> String = { await OneClick.send($0) }
     @ObservationIgnored var takesMail: @Sendable (String) async -> Bool? = { await MailDomain.takesMail($0) }
+    /// Senders quiet for this long have stopped by themselves.
+    @ObservationIgnored var stoppedAfter: TimeInterval = 365 * 86400
     /// Time to undo a delete before its senders are told: that can't be taken back.
     @ObservationIgnored var grace: Duration = .seconds(10)
 

@@ -120,16 +120,28 @@ extension ReviewService {
         [actions.reduce(0) { $0 + $1.moved.count }, unsubscribed.count, unsubscribed.values.filter(\.succeeded).count, unsubscribing.count]
     }
 
-    /// Senders of emails you deleted, and any already unsubscribed from.
+    /// Senders of emails you deleted that still email you, and any already unsubscribed from.
     public func unsubscribeSenders() -> [UnsubscribeSender] {
         let deleted = pages.flatMap { rows($0.id, "deleted.jsonl") }
         let gone = Set(deleted.map(\.uid))
         let others = items.values.filter { unsubscribed[$0.address] != nil && !gone.contains($0.id) }.map(\.row)
         var kept: [String: Int] = [:]
         for i in items.values where !inFlight.contains(i.id) { kept[i.address, default: 0] += 1 }
-        return UnsubscribeSender.list(deleted + others).map { s in
+        var newest: [String: Date] = [:]
+        for i in items.values { newest[i.address] = max(newest[i.address] ?? .distantPast, i.row.date) }
+        for r in deleted {
+            let a = UnsubscribeSender.key(r.sender)
+            newest[a] = max(newest[a] ?? .distantPast, r.date)
+        }
+        let cutoff = Date() - stoppedAfter
+        return UnsubscribeSender.list(deleted + others).compactMap { s in
             var s = s
+            // An old address has likely gone, and would only send back an error
+            if let m = s.mail, m.date < cutoff { s.mail = nil }
             s.state = state(of: s, kept: kept[s.address] ?? 0)
+            // Nothing to gain from a sender that stopped by itself
+            if ![.done, .emailed, .sending].contains(s.state), newest[s.address] ?? .distantPast < cutoff { return nil }
+            if s.state == .manual, s.mail == nil, s.web == nil { return nil }  // nothing you could do
             return s
         }
     }
@@ -179,7 +191,9 @@ extension ReviewService {
     /// An address that can't get mail is reported, and nothing is sent. One that
     /// somebody may read always asks.
     public func startUnsubscribeEmail(_ s: UnsubscribeSender) async -> Bool {
-        guard let mail = s.email, let link = s.mail, unsubscribing.insert(s.address).inserted else { return false }
+        guard let mail = s.email, let link = s.mail, link.date >= Date() - stoppedAfter,
+            unsubscribing.insert(s.address).inserted
+        else { return false }
         let works = await takesMail(mail.domain)
         if works == false {
             record(s, UnsubscribeResult.notSent + "\(mail.domain) no longer takes email.", link)

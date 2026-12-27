@@ -20,6 +20,8 @@ private let mail: [Int: String] = [
     let s = try ReviewService(email: "me@example.com", home: home, local: local, claudeKey: { nil }) { box }
     s.config.plan = plan
     s.takesMail = { _ in true }
+    s.stoppedAfter = .infinity  // the test emails are from 2020
+    s.refresh()
     return s
 }
 
@@ -150,6 +152,44 @@ private let mail: [Int: String] = [
         try s.applyEarlierDecisions()
         await s.wait()
         #expect(server.inbox.keys.sorted() == [12, 15])
+    }
+
+    @Test func ranksByFutureMailAndSetsStoppedSendersAside() async throws {
+        let old = "Old <old@old.example>", often = "Often <often@often.example>"
+        var box = Dictionary(uniqueKeysWithValues: (1...4).map { ($0, message("Your login code", from: old)) })
+        for i in 5...6 { box[i] = message("Your login code", from: often) }
+        let server = try await FakeIMAP(box)
+        let s = try service(server)
+        try await scan(s)
+        #expect(s.board.senders.map(\.address) == ["old@old.example", "often@often.example"])  // both long ago: by count
+        for i in ["5", "6"] { s.items[i]!.row.date = Date() - 86400 }
+        s.stoppedAfter = 365 * 86400
+        s.refresh()
+        #expect(s.board.senders.map(\.address) == ["often@often.example", "old@old.example"])
+        #expect(s.board.senders.map(\.stopped) == [false, true])
+        #expect(abs(s.board.senders[0].perMonth - 1.35) < 0.02 && s.board.suggestions == 2 && s.board.stopped.count == 4)
+
+        s.unsubscriber = { _ in "200" }
+        s.grace = .zero
+        try s.decideStopped(shown: s.board.stopped, picked: ["1", "2", "3", "4"])
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [5, 6] && s.unsubscribed.isEmpty && s.unsubscribeSenders().isEmpty)
+    }
+
+    @Test func skipsUnsubscribingFromSendersThatStopped() async throws {
+        let server = try await FakeIMAP(mail.mapValues {
+            $0.replacingOccurrences(of: "List-Unsubscribe:", with: "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nList-Unsubscribe:")
+        })
+        let s = try service(server)
+        s.unsubscriber = { _ in "200" }
+        s.grace = .zero
+        try await scan(s)
+        s.stoppedAfter = 365 * 86400
+        try s.decide(shop, .everything)
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12] && s.unsubscribed.isEmpty && s.unsubscribeSenders().isEmpty)
+        s.stoppedAfter = .infinity
+        #expect(state(s, shop) == .ready)
     }
 
     @Test func incomingRateAveragesWholeDays() throws {
@@ -396,7 +436,7 @@ private let mail: [Int: String] = [
         }
         let decide = try clock.measure { try s.decide(s.board.senders[0].address, .keep) }
         print("TIMING open \(open) decide \(decide)")
-        #expect(s.board.suggestions > 8000)
+        #expect(s.board.suggestions + s.board.stopped.count > 8000)
     }
 
     @Test func appPasswordSignsInScansDeletesAndUndoes() async throws {
@@ -525,6 +565,11 @@ private let mail: [Int: String] = [
         #expect(await s.startUnsubscribeEmail(sender))  // "out@" may be a person
         s.sendsWithoutAsking = false
         await s.wait()
+        #expect(smtp.lines.isEmpty)
+
+        s.stoppedAfter = 365 * 86400  // an address from an old email isn't tried
+        #expect(await s.startUnsubscribeEmail(sender) == false)
+        s.stoppedAfter = .infinity
         #expect(smtp.lines.isEmpty)
 
         smtp.refuse = "AUTH"

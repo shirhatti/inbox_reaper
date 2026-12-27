@@ -35,6 +35,10 @@ link. The app asks each time until you tell it not to,
 and always asks when the address may be a person's. It first checks DNS that the
 address's domain still takes mail, and doesn't send if not.
 
+Senders are listed by how much future mail deciding them is likely to stop, from how
+often they've written lately. Those silent for over a year are set aside in one
+group, and the app doesn't unsubscribe from them.
+
 With Always Do This on, new mail from senders you chose to delete goes to Trash by
 itself; the app looks for new mail every half hour while it's open. What Undo brings
 back stays. Old notices gathers delivery updates, statement notices and calendar

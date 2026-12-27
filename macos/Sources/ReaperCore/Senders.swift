@@ -27,7 +27,7 @@ public struct SenderAction: Codable, Sendable, Identifiable {
     public var moved: [Moved] = []
     var trashValidity: String?
     public var undone = false
-    /// Old notices, whose senders still have news for you: nothing is unsubscribed.
+    /// Old notices or senders that stopped: nothing is unsubscribed.
     var notices: Bool?
     public var error: String?
 }
@@ -49,19 +49,29 @@ public struct SenderGroup: Identifiable, Sendable {
     /// Newest first.
     public var items: [ReviewItem]
     public var suggested: Set<String> = []
+    /// Emails a month lately: each counts half as much for every 30 days of age.
+    public var perMonth = 0.0
+    /// How much future mail deciding is likely to stop. Suggested emails count in
+    /// full; the rest a quarter, as you may well keep them.
+    var impact = 0.0
+    /// Nothing for over a year, so deciding changes nothing about what arrives.
+    public var stopped = false
     public var id: String { address }
 }
 
 /// What's left to decide, worked out from the scans and your decisions.
 public struct SenderBoard: Sendable {
-    /// Undecided senders, most suggested deletes first.
+    /// Undecided senders, those whose decision stops the most future mail first.
     public var senders: [SenderGroup] = []
-    /// The suggested email of each sender that has just one.
+    /// Suggested emails from senders that stopped emailing you over a year ago.
+    public var stopped: [ReviewItem] = []
+    /// The suggested email of each sender still active that has just one.
     public var oneOffs: [ReviewItem] = []
     /// Delivery updates, statement notices and calendar reminders over 30 days old.
     public var notices: [ReviewItem] = []
     /// Emails your earlier decisions cover that haven't been moved yet.
     public var waiting: [ReviewItem] = []
+    /// Suggested emails from senders still active.
     public var suggestions = 0
 }
 
@@ -94,7 +104,8 @@ extension ReviewService {
     func refresh() {
         let inReview = Set(state.batches.filter { $0.status == .ready }.map(\.id))
         let handled = handled
-        let old = Date() - 30 * 86400
+        let now = Date()
+        let old = now - 30 * 86400
         var groups: [String: SenderGroup] = [:]
         var next = SenderBoard()
         for i in items.values where !inFlight.contains(i.id) {
@@ -115,16 +126,26 @@ extension ReviewService {
             var g = g
             g.items.sort(by: newest)
             g.name = g.items[0].name
+            g.stopped = g.items[0].row.date < now - stoppedAfter
+            for i in g.items {
+                let rate = pow(2, -max(0, now.timeIntervalSince(i.row.date)) / (30 * 86400)) * M_LN2
+                g.perMonth += rate
+                g.impact += g.suggested.contains(i.id) ? rate : rate / 4
+            }
             return g
         }
         .sorted { a, b in
-            a.suggested.count != b.suggested.count ? a.suggested.count > b.suggested.count
+            // To a tenth: smaller differences are noise
+            let (x, y) = ((a.impact * 10).rounded(), (b.impact * 10).rounded())
+            return x != y ? x > y : a.suggested.count != b.suggested.count ? a.suggested.count > b.suggested.count
                 : a.items.count != b.items.count ? a.items.count > b.items.count : a.id < b.id
         }
-        next.oneOffs = next.senders.filter { $0.suggested.count == 1 }
+        next.oneOffs = next.senders.filter { !$0.stopped && $0.suggested.count == 1 }
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.notices.sort(by: newest)
-        next.suggestions = next.senders.reduce(0) { $0 + $1.suggested.count }
+        next.stopped = next.senders.filter(\.stopped)
+            .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
+        next.suggestions = next.senders.reduce(0) { $0 + ($1.stopped ? 0 : $1.suggested.count) }
         board = next
     }
 
@@ -184,12 +205,21 @@ extension ReviewService {
     /// Deletes the picked old notices and keeps the rest. Decides nothing about
     /// later emails, and unsubscribes from nothing.
     public func decideNotices(shown: [ReviewItem], picked: Set<String>) throws {
-        let ids = Set(shown.map(\.id)).intersection(board.notices.map(\.id))
+        try decideOld("Old notices", board.notices, shown, picked)
+    }
+
+    /// The same for senders that stopped emailing you.
+    public func decideStopped(shown: [ReviewItem], picked: Set<String>) throws {
+        try decideOld("Senders that stopped", board.stopped, shown, picked)
+    }
+
+    private func decideOld(_ name: String, _ all: [ReviewItem], _ shown: [ReviewItem], _ picked: Set<String>) throws {
+        let ids = Set(shown.map(\.id)).intersection(all.map(\.id))
         let chosen = ids.intersection(picked)
         guard !ids.isEmpty else { return }
         try add(
             SenderAction(
-                id: 0, name: "Old notices", choice: chosen.isEmpty ? .keep : .suggested,
+                id: 0, name: name, choice: chosen.isEmpty ? .keep : .suggested,
                 spared: Array(ids.subtracting(chosen)), notices: true), chosen)
     }
 
