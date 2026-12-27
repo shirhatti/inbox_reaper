@@ -568,7 +568,12 @@ extension ReviewService {
         }
         if !back.isEmpty || archived { book.undoWorks = true }
         try markUndone(id)
-        if archived { await loadArchive(box) }  // they have new numbers
+        if archived, await !loadArchive(box), let own = try? connect() {  // they have new numbers
+            Task {
+                await listArchive(own)
+                await own.close()
+            }
+        }
     }
 
     private func countDeleted(_ page: Int) {
@@ -580,7 +585,7 @@ extension ReviewService {
     }
 
     /// Changes or drops (nil) rows of a page's file, leaving other lines as they are.
-    private func editLines(_ page: Int, _ name: String, _ change: (ReportRow) -> ReportRow?) throws {
+    func editLines(_ page: Int, _ name: String, _ change: (ReportRow) -> ReportRow?) throws {
         let url = files.batch(page).appending(path: name)
         guard let data = try? Data(contentsOf: url) else { return }
         var out = Data()

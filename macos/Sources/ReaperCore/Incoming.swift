@@ -80,15 +80,19 @@ extension ReviewService {
         let waiting = Set(board.waiting.map(\.id)).subtracting(book.returned ?? [])
         // A running page writes its report before its emails are in `items`:
         // missing there, they'd look deleted. The server's dates cover them.
-        let reports = pages.filter { $0.status != .dryRun }.map { files.batch($0.id).appending(path: "report.jsonl") }
+        let reports = pages.filter { $0.status != .dryRun }.map { (url: files.batch($0.id).appending(path: "report.jsonl"), began: $0.createdAt) }
         // Until everything is scanned, later mail is only partly known
         let now = unscanned == 0 ? Date() : storage?.asked ?? Date()
         let began = unsubscribed.values.filter(\.succeeded).map(\.at).min()
         return await Task.detached {
             var emails: [(date: Date, stayed: Bool, waiting: Bool)] = []
             var seen: Set<String> = []
-            for row in reports.flatMap({ JSON.lines(ReportRow.self, at: $0) }) where seen.insert(row.uid).inserted {
-                emails.append((dates[row.uid] ?? row.date, here.contains(row.uid), waiting.contains(row.uid)))
+            for report in reports {
+                for row in JSON.lines(ReportRow.self, at: report.url) where seen.insert(row.uid).inserted {
+                    // Dated after its scan began: a stand-in for a date that couldn't be read
+                    guard let date = dates[row.uid] ?? (row.date < report.began ? row.date : nil) else { continue }
+                    emails.append((date, here.contains(row.uid), waiting.contains(row.uid)))
+                }
             }
             for (uid, date) in dates where !seen.contains(uid) { emails.append((date, true, false)) }
             return IncomingRate.build(emails, began: began, now: now)

@@ -320,21 +320,31 @@ public actor Mailbox {
         }
     }
 
+    struct Message: Sendable {
+        var raw: Data
+        var arrived: Date?  // when the server got it
+    }
+
     /// Whole messages by UID, or just their From and Subject, without marking
     /// them read. Missing UIDs are left out.
     func fetch(_ uids: [String], headersOnly: Bool = false) async throws -> [String: Data] {
+        try await messages(uids, headersOnly: headersOnly).mapValues(\.raw)
+    }
+
+    /// The same, with when each arrived.
+    func messages(_ uids: [String], headersOnly: Bool = false) async throws -> [String: Message] {
         if uids.isEmpty { return [:] }
         let part = headersOnly ? "HEADER.FIELDS (FROM SUBJECT)" : ""
         return try await exclusive("EXAMINE") { c in
-            func get(_ set: String) async throws -> [String: Data] {
-                var out: [String: Data] = [:]
-                for r in try await c.command("UID FETCH \(set) (UID BODY.PEEK[\(part)])") {
-                    if let uid = Self.uid.groups(r.text)?[1], let raw = r.literals.first { out[uid] = raw }
+            func get(_ set: String) async throws -> [String: Message] {
+                var out: [String: Message] = [:]
+                for r in try await c.command("UID FETCH \(set) (UID INTERNALDATE BODY.PEEK[\(part)])") {
+                    if let uid = Self.uid.groups(r.text)?[1], let raw = r.literals.first { out[uid] = Message(raw: raw, arrived: Self.received(r.text)) }
                 }
                 return out
             }
             do { return try await get(uids.joined(separator: ",")) } catch let e as IMAPError where !e.reconnect && e.temporary != .busy {
-                var out: [String: Data] = [:]
+                var out: [String: Message] = [:]
                 var trouble: IMAPError?
                 for u in uids {
                     do { out.merge(try await get(u)) { a, _ in a } } catch let e as IMAPError where !e.reconnect {

@@ -150,8 +150,23 @@ extension ReviewService {
     static let bigEmail = 1_000_000
     static let bigBatch = 4
 
+    static let archiveTries = 10
+
+    /// Lists the archive, trying again later while the server has trouble.
+    func listArchive(_ box: Mailbox) async {
+        for i in 0..<Self.archiveTries {
+            if await loadArchive(box) { return }
+            await box.close()
+            guard i < Self.archiveTries - 1 else { break }
+            do { try await Task.sleep(for: retryDelays[min(i, retryDelays.count - 1)]) } catch { return }
+        }
+        storage?.archiveNote = "The mail server couldn't list archived emails. The app tries again when you next open it. "
+    }
+
     /// Lists the biggest archived emails, after the INBOX's sizes are known.
-    func loadArchive(_ box: Mailbox) async {
+    /// False if it's worth trying again later.
+    func loadArchive(_ box: Mailbox) async -> Bool {
+        var done = true
         let me = email.lowercased()
         let config = config
         let kept = Set(book.decisions.filter { $0.value == .keep }.keys)
@@ -163,9 +178,13 @@ extension ReviewService {
             return from != me && !kept.contains(from) && Filters.keywords(e, config) == nil && Filters.whitelist(e, config) == nil
             }
             storage?.archiveNote = found == nil ? "This server's archive can't be told from sent mail, so it isn't listed. " : nil
+        } catch where Self.isPassing(error) {
+            storage?.archiveNote = "Archived emails aren't listed yet: the mail server is having trouble, so the app will try again. "
+            done = false
         } catch { storage?.archiveNote = "Couldn't list archived emails: \(error.localizedDescription). " }
         storage?.archive = found
         refresh()
+        return done
     }
 
     /// The same last check as for the INBOX, then Trash.

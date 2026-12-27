@@ -132,7 +132,7 @@ final class FakeIMAP: @unchecked Sendable {
             }
             if !unreadable.isDisjoint(with: uids(w[3])) { return "\(tag) NO [SERVERBUG] UID FETCH Server error\r\n" }
             return uids(w[3]).compactMap { u in
-                current[u].map { "* 1 FETCH (BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
+                current[u].map { "* 1 FETCH (\(received[u].map { "INTERNALDATE \"\($0)\" " } ?? "")BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
             }.joined() + ok
         }
         if rest.hasPrefix("UID COPY") {

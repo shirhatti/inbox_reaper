@@ -41,6 +41,7 @@ struct HomeView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     graph(d)
+                    if service.trashed > 0 { trashed(service.trashed) }
                     tasks(d)
                     if let s = service.storage { storage(s) }
                 }
@@ -72,6 +73,13 @@ struct HomeView: View {
     private func confirm(_ count: Int, _ run: @escaping () -> Void) {
         guard count > 0, !service.undoWorks else { return run() }
         pending = Pending(count, run)
+    }
+
+    private func trashed(_ n: Int) -> some View {
+        HStack(spacing: 6) {
+            Label("\(n.formatted()) email\(n == 1 ? "" : "s") moved to Trash so far", systemImage: "trash").monospacedDigit()
+            Button("Show") { app.show(.decided) }.buttonStyle(.link)
+        }
     }
 
     // MARK: graph

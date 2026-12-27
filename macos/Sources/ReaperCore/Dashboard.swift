@@ -35,6 +35,12 @@ public struct Dashboard: Sendable {
 }
 
 extension ReviewService {
+    /// Every email the app has moved to this account's Trash, less those put back.
+    public var trashed: Int {
+        state.batches.reduce(0) { $0 + $1.deleted }
+            + book.actions.reduce(0) { $0 + $1.moved.count { $0.folder != nil } }  // archived ones have no page
+    }
+
     public var dashboard: Dashboard {
         var d = Dashboard()
         let month = Date() - 30 * 86400
@@ -81,7 +87,27 @@ extension ReviewService {
             storage?.used = quota.used
             storage?.limit = quota.limit
         }
+        await mendDates(box)
         refresh()
-        await loadArchive(box)
+        await listArchive(box)
+    }
+
+    /// Emails whose own date can't be read were once recorded as sent when they
+    /// were scanned. Gives those, and any dated after they arrived, the arrival date.
+    private func mendDates(_ box: Mailbox) async {
+        var wrong: [Int: [String: Date]] = [:]
+        for i in items.values {
+            if let arrived = storage?.dates[i.id], MailDate.isTooLate(i.row.date, arrived: arrived) { wrong[i.page, default: [:]][i.id] = arrived }
+        }
+        guard !wrong.isEmpty, let validity = try? await box.inbox().validity else { return }
+        for (page, dates) in wrong where batch(page)?.uidvalidity == validity {
+            try? editLines(page, "report.jsonl") { row in
+                var row = row
+                if let d = dates[row.uid] { row.date = d }
+                return row
+            }
+            load(page)
+            await Task.yield()
+        }
     }
 }

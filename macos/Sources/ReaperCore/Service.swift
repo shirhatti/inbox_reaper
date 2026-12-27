@@ -285,7 +285,7 @@ public final class ReviewService {
     }
 
     /// Worth trying again later: the connection or the server failed, not the request.
-    private static func isPassing(_ error: Error) -> Bool {
+    static func isPassing(_ error: Error) -> Bool {
         if let e = error as? IMAPError { return e.reconnect || e.temporary != nil }
         return error is URLError
     }
@@ -464,11 +464,11 @@ public final class ReviewService {
             let picked = Self.recent(count, of: dates, using: &rng).sorted { Int($0)! < Int($1)! }
             var progress = RunProgress(total: picked.count)
             for i in stride(from: 0, to: picked.count, by: Mailbox.fetchBatch) {
-                let raw = try await mailbox.fetch(Array(picked[i..<min(i + Mailbox.fetchBatch, picked.count)]))
+                let raw = try await mailbox.messages(Array(picked[i..<min(i + Mailbox.fetchBatch, picked.count)]))
                 let new = await Task.detached {
                     raw.map {
                         Sample(
-                            uid: $0, sampledAt: Date(), email: Email(uid: $0, raw: $1),
+                            uid: $0, sampledAt: Date(), email: Email(uid: $0, raw: $1.raw, arrived: $1.arrived),
                             pickedBy: .random)
                     }
                         .sorted { Int($0.uid)! < Int($1.uid)! }

@@ -267,6 +267,64 @@ private let mail: [Int: String] = [
         #expect(s.actions[1].error != nil && server.archive[2] != nil && server.trash.isEmpty)
     }
 
+    @Test func unreadableDatesUseTheArrivalDate() async throws {
+        let undated = message("Notes").replacingOccurrences(of: "Mon, 6 Jan 2020 10:00:00 +0000", with: "soon")
+        let future = message("Notes").replacingOccurrences(of: "6 Jan 2020", with: "6 Jan 2090")
+        let server = try await FakeIMAP([1: undated, 2: future, 3: message("Notes"), 4: undated])
+        for u in 1...4 { server.received[u] = "05-Mar-2021 10:00:00 +0000" }
+        server.received[3] = "01-Feb-2021 10:00:00 +0000"  // the first week of the graph isn't drawn
+        let arrived = try #require(ISO8601DateFormatter().date(from: "2021-03-05T10:00:00Z"))
+        let s = try service(server)
+        try await scan(s, 4)
+        #expect(s.items["1"]?.row.date == arrived && s.items["2"]?.row.date == arrived && s.items["4"]?.row.date == arrived)
+        #expect(s.items["3"]!.row.date < arrived)
+
+        // As an older version recorded them; 4 has since been deleted
+        try s.editLines(1, "report.jsonl") { row in
+            var row = row
+            if row.uid != "3" { row.date = Date() }
+            return row
+        }
+        s.load(1)
+        server.inbox[4] = nil
+        s.items["4"] = nil
+        await s.loadStorage()
+        #expect(s.items["1"]?.row.date == arrived && s.items["2"]?.row.date == arrived)
+        #expect(s.rows(1).first { $0.uid == "1" }?.date == arrived)
+        // The deleted one's date is unknown, so it isn't drawn as arriving today
+        let later = Date() + 2 * 86400
+        s.storage?.asked = later
+        s.state.batches[0].remainingAfter = 1
+        #expect(try #require(await s.incomingRate()).days.reduce(0) { $0 + $1.arrived } == 2)
+    }
+
+    @Test func archiveListingOutlastsServerTrouble() async throws {
+        let big = "From: A <a@b.example>\r\nSubject: Photos\r\nMessage-ID: <p@x>\r\n\r\n" + String(repeating: "a", count: 1_100_000)
+        for (faults, listed) in [(2, true), (100, false)] {
+            let server = try await FakeIMAP(mail)
+            server.sent = [1: message("Sent")]
+            server.archive = [1: big]
+            let s = try service(server)
+            s.retryDelays = [.milliseconds(5)]
+            server.trouble = ["UID FETCH 1:* (UID RFC822.SIZE)": faults]
+            await s.loadStorage()
+            #expect((s.storage?.archive?.items.count == 1) == listed && (s.storage?.archiveNote == nil) == listed)
+            #expect(s.storage?.archiveNote?.contains("SERVERBUG") != true)
+            guard listed else { continue }
+            // The total counts archived emails too, and forgets those put back
+            try await scan(s)
+            #expect(s.trashed == 0)
+            try s.deleteBiggest(["archive-1"])
+            await s.wait()
+            try s.decide(shop, .suggested)
+            await s.wait()
+            #expect(server.trash.count > 1 && s.trashed == server.trash.count)
+            try s.undo(try #require(s.lastAction?.id))
+            await s.wait()
+            #expect(s.trashed == server.trash.count)
+        }
+    }
+
     @Test func scansNewestFirstAroundOlderPages() async throws {
         let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (21...100).map { ($0, message("Notes")) }))
         let s = try service(server)
@@ -361,6 +419,10 @@ private let mail: [Int: String] = [
         try s.decide(shop, .suggested)
         await s.wait()
         try await scan(s, 3)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "dd-MMM-yyyy HH:mm:ss Z"
+        server.received[13] = f.string(from: Date() - 86400)
         s.items["13"]!.row.date = Date() - 86400
         s.items["12"]!.isNotice = true
         s.refresh()

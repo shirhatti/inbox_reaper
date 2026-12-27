@@ -139,7 +139,9 @@ extension Email {
         "x-ibm-mkt", "x-job",
     ]
 
-    public init(uid: String, raw: Data) {
+    /// `arrived` is when the mail server got it, for when its own date can't be
+    /// read or can't be true.
+    public init(uid: String, raw: Data, arrived: Date? = nil) {
         let msg = MIMEMessage.parse(raw)
         let walk = msg.walk
 
@@ -171,7 +173,7 @@ extension Email {
         self.init(
             uid: uid, subject: msg.decoded("Subject"), sender: msg.decoded("From"),
             body: TextUtils.truncateSymmetric(body, max: Self.maxBody),
-            date: MailDate.parse(msg.decoded("Date")) ?? Date())
+            date: MailDate.sent(msg.decoded("Date"), arrived: arrived))
 
         let structure = HTMLScanner.structure(part("text/html"))
         links = structure.links.isEmpty ? TextUtils.findURLs(part("text/plain")) : structure.links
@@ -204,6 +206,15 @@ enum MailDate {
         "UT": 0, "UTC": 0, "GMT": 0, "Z": 0, "AST": -400, "ADT": -300, "EST": -500, "EDT": -400,
         "CST": -600, "CDT": -500, "MST": -700, "MDT": -600, "PST": -800, "PDT": -700,
     ]
+
+    /// Clocks can be a little off, but nothing is sent long after it arrived.
+    static func isTooLate(_ sent: Date, arrived: Date) -> Bool { sent > arrived + 86400 }
+
+    static func sent(_ header: String, arrived: Date?) -> Date {
+        let sent = parse(header)
+        if let arrived { return sent.flatMap { isTooLate($0, arrived: arrived) ? nil : $0 } ?? arrived }
+        return sent ?? Date()
+    }
 
     static func parse(_ header: String) -> Date? {
         var d = header.words

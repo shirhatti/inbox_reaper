@@ -86,8 +86,8 @@ struct Pipeline: Sendable {
             Array(uids[$0..<min($0 + Mailbox.fetchBatch, uids.count)])
         }
         guard !batches.isEmpty else { return }
-        func fetch(_ i: Int) -> Task<[String: Data], Error>? {
-            i < batches.count ? Task { try await mailbox.fetch(batches[i]) } : nil
+        func fetch(_ i: Int) -> Task<[String: Mailbox.Message], Error>? {
+            i < batches.count ? Task { try await mailbox.messages(batches[i]) } : nil
         }
         var next = fetch(0)
         defer { next?.cancel() }
@@ -99,21 +99,21 @@ struct Pipeline: Sendable {
                 let messages = try await next!.value
                 next = fetch(i + 1)
                 for uid in batches[i] {
-                    guard let raw = messages[uid] else { continue }
+                    guard let message = messages[uid] else { continue }
                     if running >= limit, let row = try await group.next() {
                         running -= 1
                         try await each(row)
                     }
                     running += 1
-                    group.addTask { try await row(uid, raw) }
+                    group.addTask { try await row(uid, message) }
                 }
             }
             for try await row in group { try await each(row) }
         }
     }
 
-    private func row(_ uid: String, _ raw: Data) async throws -> ReportRow {
-        let e = Email(uid: uid, raw: raw)
+    private func row(_ uid: String, _ m: Mailbox.Message) async throws -> ReportRow {
+        let e = Email(uid: uid, raw: m.raw, arrived: m.arrived)
         var r = ReportRow(
             uid: uid, operation: "keep", date: e.date, sender: e.sender, subject: e.subject,
             unsubscribe: e.unsubscribe)

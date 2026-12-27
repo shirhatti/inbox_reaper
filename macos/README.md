@@ -34,6 +34,8 @@ standard IMAP (`RFC822.SIZE`, and `QUOTA` where the server has it). Space is onl
 emptied. The biggest emails include archived ones, found by the server's special-use
 folders (RFC 6154). Sent mail is left out: anything also in Sent, from the account
 itself, or without a Message-ID is skipped. Undo returns an email to its own folder.
+If the server has trouble listing the archive, the app tries again by itself. Home also
+totals the emails moved to Trash so far, less those put back.
 
 Everything works from the keyboard; each page lists its keys at the bottom. D accepts a
 sender's suggestions without asking. Each delete starts 30 seconds after its decision,
