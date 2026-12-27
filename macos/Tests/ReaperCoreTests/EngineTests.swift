@@ -844,6 +844,58 @@ private let mail: [Int: String] = [
         #expect(s.job?.failed == true && s.pages.isEmpty && server.inbox.count == 6)
     }
 
+    @Test func fastPathLearnsFromTheAI() throws {
+        var rng = SeededRandom(seed: 3)
+        func answers(_ n: Int, wrong: Int = 0) -> [AILabel] {
+            (0..<n).map { i in
+                let promo = i % 2 == 0
+                return AILabel(
+                    uid: "\(i)", label: promo != (wrong > 0 && i % wrong == 0) ? .delete : .keep, confidence: 0.9, model: AIModel.local,
+                    question: AILabel.question, features: ["promo": promo ? 1 : 0, "noise": Double.random(in: 0...1, using: &rng)],
+                    sender: "s\(i % 97).example")
+            }
+        }
+        #expect(FastPath.train(answers(FastPath.enough - 1)) == nil)
+        #expect(FastPath.train(answers(1200, wrong: 3)) == nil)  // agrees with the AI too rarely
+        let fast = try #require(FastPath.train(answers(1200)))
+        let promo = Email(uid: "1", raw: Data("From: Shop <news@shop.example>\r\nSubject: Autumn picks\r\n\r\nHi".utf8))
+        let notice = Email(uid: "1", raw: Data("From: Shop <news@shop.example>\r\nSubject: Notice of data breach\r\n\r\nHi".utf8))
+        #expect(fast.decide(promo, ["promo": 1, "noise": 0.5])?.decision == .delete)
+        #expect(fast.decide(promo, ["promo": 0, "noise": 0.5])?.decision == .keep)
+        #expect(fast.decide(promo, ["promo": 1, "noise": 0.5, "sender.freemail": 1]) == nil)
+        #expect(fast.decide(notice, ["promo": 1, "noise": 0.5]) == nil)
+    }
+
+    @Test func fastPathSkipsTheAIButIsAudited() async throws {
+        final class Counting: LocalClassifier, @unchecked Sendable {
+            var asked = 0
+            func classify(_ messages: [ReaperCore.ChatMessage], model: String) async throws -> Verdict {
+                asked += 1
+                return Verdict(delete: false, confidence: 0.9)
+            }
+            func unload() async {}
+        }
+        let model = Counting()
+        let config = Config(email: "me@example.org")
+        let labels = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let sure = Combiner(
+            featureNames: ["header.list_unsubscribe"], mean: [0], scale: [1], weights: [9], bias: -4, deleteThreshold: 0.9,
+            keepThreshold: 0, trainedOn: 1000)
+        let p = try Pipeline(
+            config: config, rules: nil, combiner: nil, ai: AIDecider(config: config, cache: nil, claude: nil, local: model),
+            aiLabels: labels, fast: FastPath(scorer: sure))
+        func email(_ uid: String, _ more: String = "") -> Email {
+            Email(uid: uid, raw: Data("From: Shop <news@shop.example>\r\nSubject: Autumn picks\r\n\(more)Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n\r\nHello".utf8))
+        }
+        let bulk = "List-Unsubscribe: <https://shop.example/u>\r\n"
+        let quick = try await p.classify(email("11", bulk))
+        #expect(quick.decision == .delete && quick.reason == .fastPath && model.asked == 0)
+        #expect(try await p.classify(email("12")).reason == .aiClassified && model.asked == 1)
+        #expect(try await p.classify(email("20", bulk)).reason == .aiClassified && model.asked == 2)
+        let kept = AILabel.latest(labels, model: AIModel.local)
+        #expect(kept.map(\.uid) == ["12", "20"] && kept.map(\.weight) == [nil, 10] && kept[0].sender == "shop.example")
+    }
+
     @Test func aiGetsHintsWithoutACombiner() async throws {
         final class Asked: LocalClassifier, @unchecked Sendable {
             var prompt = ""
@@ -872,27 +924,30 @@ private let mail: [Int: String] = [
         #expect(AILabel.examples(url, excluding: []).count == 1)
     }
 
-    @Test func samplesVariedAndRandomEmailsReadOnly() async throws {
-        // 60 near-identical sales and four one-offs
-        var inbox: [Int: String] = [:]
-        for i in 1...60 { inbox[i] = message("Big sale ends tonight \(i)") }
-        let odd = ["Flight itinerary flight itinerary", "Dentist reminder dentist reminder", "Rent receipt rent receipt", "Book club book club"]
-        for (i, subject) in odd.enumerated() { inbox[61 + i] = message(subject, from: "a\(i)@b\(i).example") }
-        let server = try await FakeIMAP(inbox)
+    @Test func samplesRecentEmailsReadOnly() async throws {
+        let server = try await FakeIMAP(Dictionary(uniqueKeysWithValues: (1...60).map { ($0, message("Sale \($0)")) }))
         let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let s = try service(server, home: home)
         try s.sample(12)
         await s.wait()
         #expect(s.samples.count == 12 && Set(s.samples.map(\.uid)).count == 12)
-        #expect(s.samples.filter { $0.pickedBy == .random }.count >= 3)
-        #expect(s.samples.contains { $0.pickedBy == .cluster })
-        #expect(!server.seen("HEADER.FIELDS").isEmpty)
         for verb in ["STORE", "COPY", "EXPUNGE", "SELECT"] { #expect(server.seen(verb).isEmpty) }
-        #expect(try service(server, home: home).samples.map(\.pickedBy) == s.samples.map(\.pickedBy))
+        #expect(try service(server, home: home).samples.map(\.uid) == s.samples.map(\.uid))
         // More than there are: takes what's left and stops
         try s.sample(100)
         await s.wait()
-        #expect(s.job?.failed == false && s.samples.count == 64)
+        #expect(s.job?.failed == false && s.samples.count == 60)
+
+        // As many from ten years ago as from this month: picks almost only new ones
+        var rng = SeededRandom(seed: 1)
+        let now = Date()
+        let dates = Dictionary(uniqueKeysWithValues: (0..<2000).map { ("\($0)", now - Double($0 < 1000 ? 10 : 3650) * 86400) })
+        let picked = ReviewService.recent(500, of: dates, now: now, using: &rng)
+        #expect(Set(picked).count == 500 && picked.filter { Int($0)! >= 1000 }.count < 5)
+        // Twice as likely when 180 days newer
+        let mixed = Dictionary(uniqueKeysWithValues: (0..<20000).map { ("\($0)", now - Double($0 < 10000 ? 0 : 180) * 86400) })
+        let new = ReviewService.recent(1500, of: mixed, now: now, using: &rng).filter { Int($0)! < 10000 }.count
+        #expect((900...1100).contains(new))
     }
 
     @Test func missingClaudeKeyStopsBeforeAnything() async throws {
@@ -971,13 +1026,5 @@ private let mail: [Int: String] = [
         #expect(AIDecider(config: c, cache: nil, claude: nil, local: nil, similarity: s)?.similarity != nil)
         c.plan = .claude
         #expect(AIDecider(config: c, cache: nil, claude: nil, local: nil, similarity: s)?.similarity == nil)
-    }
-
-    @Test func clusterPicksAreDistinctAndSkipEmptyTexts() {
-        let texts = (0..<96).map { "sale \(["tonight", "today", "now"][$0 % 3]) shop" } + ["", "rent receipt home", "rent receipt home"]
-        var rng = SeededRandom(seed: 3)
-        let picked = ClusterPicker.pick(20, from: texts, using: &rng)
-        #expect(!picked.isEmpty && picked.count <= 20 && Set(picked).count == picked.count && !picked.contains(96))
-        #expect(ClusterPicker.pick(5, from: ["", ""], using: &rng).isEmpty)
     }
 }

@@ -23,6 +23,10 @@ struct InboxReaperApp: App {
                     Button(p.rawValue) { app.show(p) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")))
                 }
             }
+            CommandMenu("Training") {
+                Button("Save 300 Recent Emails to Label") { app.attempt { try app.service?.sample(300) } }
+                    .disabled(app.service?.isBusy != false)
+            }
         }
         Settings { SettingsView().environment(app) }
     }

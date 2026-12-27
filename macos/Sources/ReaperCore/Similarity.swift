@@ -95,37 +95,3 @@ struct Similarity: Sendable {
         return Verdict(delete: p >= 0.5, confidence: max(p, 1 - p))
     }
 }
-
-/// Chooses varied emails to label: groups them by wording and takes the most
-/// typical one of each group. For the same number of labels the combiner
-/// learned more from these than from random picks.
-enum ClusterPicker {
-    /// Up to `count` indices into `texts`; fewer when groups share a member.
-    static func pick(_ count: Int, from texts: [String], using rng: inout SeededRandom) -> [Int] {
-        guard count > 0 else { return [] }
-        let words = WordVectors(texts)
-        let vectors = texts.map(words.vector)
-        let usable = vectors.indices.filter { !vectors[$0].isEmpty }
-        guard usable.count > count else { return usable }
-
-        func dense(_ v: WordVectors.Vector) -> [Double] {
-            var d = [Double](repeating: 0, count: words.dimensions)
-            for (i, x) in v { d[i] = x }
-            return d
-        }
-        func dot(_ v: WordVectors.Vector, _ c: [Double]) -> Double { v.reduce(0) { $0 + $1.value * c[$1.key] } }
-        var centres = usable.shuffled(using: &rng).prefix(count).map { dense(vectors[$0]) }
-        for _ in 0..<8 {
-            var sums = [[Double]](repeating: [Double](repeating: 0, count: words.dimensions), count: count)
-            for i in usable {
-                let nearest = centres.indices.max { dot(vectors[i], centres[$0]) < dot(vectors[i], centres[$1]) }!
-                for (j, x) in vectors[i] { sums[nearest][j] += x }
-            }
-            for k in centres.indices {
-                let length = sums[k].reduce(0) { $0 + $1 * $1 }.squareRoot()
-                centres[k] = length > 0 ? sums[k].map { $0 / length } : dense(vectors[usable.randomElement(using: &rng)!])
-            }
-        }
-        return Set(centres.map { c in usable.max { dot(vectors[$0], c) < dot(vectors[$1], c) }! }).sorted()
-    }
-}

@@ -28,16 +28,17 @@ public struct RunProgress: Sendable, Equatable {
     public var cost = 0.0  // US dollars
 }
 
-/// Decides emails: hard keeps, expiry, rules, the combiner, then the AI.
+/// Decides emails: hard keeps, expiry, rules, the combiner or fast path, then the AI.
 struct Pipeline: Sendable {
     let config: Config
     let rules: RuleSet?
     let combiner: Combiner?
     let ai: AIDecider?
     let aiLabels: URL?
+    let fast: FastPath?  // only without a combiner
     private let labelLock = NSLock()
 
-    init(config: Config, rules: RuleSet?, combiner: Combiner?, ai: AIDecider?, aiLabels: URL?) throws {
+    init(config: Config, rules: RuleSet?, combiner: Combiner?, ai: AIDecider?, aiLabels: URL?, fast: FastPath? = nil) throws {
         if combiner?.needsHistory == true {
             throw ReaperError("combiner.json was trained with mailbox history, which this app doesn't use. Remove it from the account's folder.")
         }
@@ -46,6 +47,7 @@ struct Pipeline: Sendable {
         self.combiner = combiner
         self.ai = ai
         self.aiLabels = aiLabels
+        self.fast = combiner == nil ? fast : nil
     }
 
     func classify(_ e: Email, now: Date = Date()) async throws -> EmailDecision {
@@ -62,11 +64,15 @@ struct Pipeline: Sendable {
             }
         }
         guard let ai else { return EmailDecision(decision: .keep, reason: .undecided) }
+        let quick = fast?.decide(e, features)
+        if let quick, !FastPath.isAudited(e.uid) { return quick }
         let d = try await ai.decide(e, signals: Features.describe(features))
-        if combiner != nil, let aiLabels, d.reason == .aiClassified, d.confidence > 0 {
+        if let aiLabels, d.reason == .aiClassified, d.confidence > 0 {
             let row = AILabel(
                 uid: e.uid, label: d.decision, confidence: d.confidence, model: d.aiModel,
-                question: AILabel.question, recorded_at: Stamp.format(Date(), zone: "+00:00"), features: features)
+                question: AILabel.question, recorded_at: Stamp.format(Date(), zone: "+00:00"), features: features,
+                sender: Filters.senderDomain(e.sender), weight: quick == nil ? nil : Double(FastPath.audit),
+                vetoed: FastPath.needsAI(subject: e.subject, features) ? true : nil)
             labelLock.withLock { try? JSON.append(row, to: aiLabels) }  // a by-product: never stops a run
         }
         return d

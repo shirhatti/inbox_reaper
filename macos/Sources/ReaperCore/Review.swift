@@ -120,7 +120,7 @@ public struct ReviewItem: Identifiable, Sendable {
         name = display.isEmpty ? address : display
         category = Self.categories.first { $0.1.matches(row.subject) }?.0 ?? "other"
         // Only what the AI or the trained rules kept: attachments and your own words are hard keeps
-        isNotice = !row.isDelete && ["ai_classified", "combiner"].contains(row.reason)
+        isNotice = !row.isDelete && ["ai_classified", "combiner", "fast_path"].contains(row.reason)
             && Self.notice.matches(row.subject.split(whereSeparator: \.isWhitespace).joined(separator: " "))
         age = max(0, now.timeIntervalSince(row.date))
         reason =
@@ -128,6 +128,7 @@ public struct ReviewItem: Identifiable, Sendable {
             case (AIModel.local?, _): "AI: this Mac"
             case (let m?, _): "AI: " + (m.contains("opus") ? "Opus" : m.contains("sonnet") ? "Sonnet" : m)
             case (_, "combiner"): "combiner"
+            case (_, "fast_path"): "quick check"
             case (_, let r?): r.replacingOccurrences(of: "_", with: " ")
             default: "?"
             }

@@ -320,7 +320,8 @@ public final class ReviewService {
             config: config, cache: cache, claude: claude, local: local,
             similarity: config.similarity == true ? Similarity(samples, labels) : nil)
         let p = try Pipeline(
-            config: config, rules: rules, combiner: combiner, ai: ai, aiLabels: files.aiLabels)
+            config: config, rules: rules, combiner: combiner, ai: ai, aiLabels: files.aiLabels,
+            fast: FastPath.load(files.fastPath))
         return (p, claude)
     }
 
@@ -364,6 +365,7 @@ public final class ReviewService {
             load(id)
             settle()
             deleteDecided()
+            await learnFastPath()
             return "Found \(progress.deletes.formatted()) emails to delete out of \(uids.count.formatted())"
         } catch {
             if batch(id)?.status == .dryRun, batch(id)?.size == 0 {
@@ -378,6 +380,22 @@ public final class ReviewService {
             }
             throw error
         }
+    }
+
+    /// Learns from the AI's answers so far, again whenever there are a third more.
+    private func learnFastPath() async {
+        guard combiner == nil, let model = config.plan.model else { return }
+        let (labels, file) = (files.aiLabels, files.fastPath)
+        await Task.detached(priority: .utility) {
+            let answers = AILabel.latest(labels, model: model)
+            let last = FastPath.load(file)?.scorer.trainedOn ?? 0
+            guard answers.count >= FastPath.enough, 3 * min(answers.count, FastPath.most) >= 4 * last else { return }
+            if let fast = FastPath.train(answers) {
+                try? fast.scorer.save(file)
+            } else {
+                try? FileManager.default.removeItem(at: file)  // it no longer agrees
+            }
+        }.value
     }
 
     private func scan(
@@ -413,8 +431,22 @@ public final class ReviewService {
         return min(keeps, labelled.count - keeps) >= Self.minEach
     }
 
-    /// Adds emails to label: a quarter at random, to measure accuracy on, and
-    /// the rest picked to differ from each other.
+    /// How fast an email's chance of being picked falls with age.
+    static let sampleHalfLife: TimeInterval = 180 * 86400
+
+    /// A random pick without repeats, each email weighted by how new it is:
+    /// decisions matter most for the kind of mail still arriving.
+    static func recent(_ count: Int, of dates: [String: Date], now: Date = Date(), using rng: inout SeededRandom) -> [String] {
+        // Efraimidis-Spirakis, in logs: old weights would underflow
+        dates.sorted { $0.key < $1.key }
+            .map { uid, date in
+                let decay = max(0, now.timeIntervalSince(date)) / sampleHalfLife * log(2)
+                return (uid, log(-log(Double.random(in: Double.leastNonzeroMagnitude..<1, using: &rng))) + decay)
+            }
+            .sorted { $0.1 < $1.1 }.prefix(count).map(\.0)
+    }
+
+    /// Saves emails to label, picked by `recent`.
     public func sample(_ count: Int) throws {
         try check()
         guard (1...1000).contains(count) else { throw ReaperError("Sample between 1 and 1,000 emails") }
@@ -423,29 +455,8 @@ public final class ReviewService {
             defer { Task { await mailbox.close() } }
             let have = Set(samples.map(\.uid))
             var rng = SeededRandom(seed: UInt64(have.count + 1))
-            let pool = try await mailbox.inbox().uids.map(String.init).filter { !have.contains($0) }
-            let shuffled = pool.shuffled(using: &rng)
-            let random = Array(shuffled.prefix((count + 3) / 4))
-            // Sender and subject of enough others to choose from
-            let others = Array(shuffled.dropFirst(random.count).prefix(max(1000, 4 * count)))
-            var heads: [(uid: String, text: String)] = []
-            for i in stride(from: 0, to: others.count, by: 250) {
-                let raw = try await mailbox.fetch(Array(others[i..<min(i + 250, others.count)]), headersOnly: true)
-                heads += raw.map { uid, d in
-                    let e = Email(uid: uid, raw: d)
-                    return (uid, "\(e.sender): \(e.subject)")
-                }
-            }
-            heads.sort { Int($0.uid)! < Int($1.uid)! }
-            let wanted = count - random.count
-            var varied = await Task.detached { [heads, rng] in
-                var rng = rng
-                return ClusterPicker.pick(wanted, from: heads.map(\.text), using: &rng).map { heads[$0].uid }
-            }.value
-            let clusters = Set(varied)
-            // Groups can share an email: make up the number at random
-            varied += others.filter { !clusters.contains($0) }.prefix(wanted - varied.count)
-            let picked = (random + varied).sorted { Int($0)! < Int($1)! }
+            let dates = try await mailbox.overview().dates.filter { !have.contains($0.key) }
+            let picked = Self.recent(count, of: dates, using: &rng).sorted { Int($0)! < Int($1)! }
             var progress = RunProgress(total: picked.count)
             for i in stride(from: 0, to: picked.count, by: Mailbox.fetchBatch) {
                 let raw = try await mailbox.fetch(Array(picked[i..<min(i + Mailbox.fetchBatch, picked.count)]))
@@ -453,7 +464,7 @@ public final class ReviewService {
                     raw.map {
                         Sample(
                             uid: $0, sampledAt: Date(), email: Email(uid: $0, raw: $1),
-                            pickedBy: clusters.contains($0) ? .cluster : .random)
+                            pickedBy: .random)
                     }
                         .sorted { Int($0.uid)! < Int($1.uid)! }
                 }.value

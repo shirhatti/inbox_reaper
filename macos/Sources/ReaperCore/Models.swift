@@ -8,6 +8,7 @@ public enum FilterReason: String, Codable, Sendable {
     case rule, expired
     case timeSensitive = "time_sensitive"
     case combiner
+    case fastPath = "fast_path"
     case aiClassified = "ai_classified"
     case undecided, none
 }

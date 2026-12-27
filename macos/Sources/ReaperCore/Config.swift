@@ -83,6 +83,7 @@ public struct AccountFiles: Sendable {
     public var samples: URL { root.appending(path: "training/samples.jsonl") }
     public var labels: URL { root.appending(path: "training/labels.jsonl") }
     public var combiner: URL { root.appending(path: "combiner.json") }
+    public var fastPath: URL { root.appending(path: "fast-path.json") }
     public var aiCache: URL { root.appending(path: "ai-cache.jsonl") }
     public var aiLabels: URL { root.appending(path: "ai-labels.jsonl") }
     public var history: URL { root.appending(path: "history.json") }
