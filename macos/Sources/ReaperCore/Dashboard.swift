@@ -57,11 +57,55 @@ extension ReviewService {
     private var clutter: [ReviewItem] {
         var seen: Set<String> = []
         // The same rule as the ticks on the Senders page
-        return (board.notices + board.stopped.filter { $0.tier == .low }).filter { seen.insert($0.id).inserted }
+        return (board.notices + board.stopped.filter { $0.tier == .low }).filter {
+            !$0.deservesALook && book.returned?.contains($0.id) != true && seen.insert($0.id).inserted
+        }
     }
 
-    /// Deletes the old clutter in one go. Unsubscribes from nothing.
-    public func clearClutter() throws { try decideOld("Old clutter", clutter, clutter, Set(clutter.map(\.id))) }
+    /// Emails in each part of the clutter, which can be undone on its own.
+    static let clutterPart = 500
+
+    /// Deletes the old clutter there is now, a part at a time. Unsubscribes from nothing.
+    public func clearClutter() throws {
+        clearing = clutter.map(\.id)
+        try clearMore(wait: true)
+    }
+
+    /// The part being moved is finished; the rest stays.
+    public func stopClearing() {
+        clearing = []
+        clearingPause?.cancel()
+    }
+
+    /// Only the first part waits, as you've had the time to change your mind.
+    func clearMore(wait: Bool = false) throws {
+        while !clearing.isEmpty {
+            let part = Set(clearing.prefix(Self.clutterPart))
+            clearing.removeFirst(min(Self.clutterPart, clearing.count))
+            // Decided or gone meanwhile: no longer clutter
+            let items = clutter.filter { part.contains($0.id) }
+            if items.isEmpty { continue }
+            return try decideOld("Old clutter", items, items, part, wait: wait)
+        }
+    }
+
+    /// The next part, or after trouble with the mail server, a while later. What
+    /// failed isn't tried again by itself.
+    func clearAfter(_ moved: Bool) {
+        guard !clearing.isEmpty else { return }
+        clearingFailures = moved ? 0 : clearingFailures + 1
+        guard clearingFailures > 0 else { return attemptClearing() }
+        guard clearingFailures < 10 else { return stopClearing() }
+        let delay = retryDelays.last ?? .seconds(900)
+        clearingPause = Task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            attemptClearing()
+        }
+    }
+
+    private func attemptClearing() {
+        do { try clearMore() } catch { stopClearing() }
+    }
 
     /// Deletes the big emails you picked. The others stay on offer.
     public func deleteBiggest(_ picked: Set<String>) throws {

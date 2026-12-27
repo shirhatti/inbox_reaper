@@ -225,14 +225,14 @@ extension ReviewService {
         try decideOld("Senders that stopped", board.stopped, shown, picked)
     }
 
-    func decideOld(_ name: String, _ all: [ReviewItem], _ shown: [ReviewItem], _ picked: Set<String>) throws {
+    func decideOld(_ name: String, _ all: [ReviewItem], _ shown: [ReviewItem], _ picked: Set<String>, wait: Bool = true) throws {
         let ids = Set(shown.map(\.id)).intersection(all.map(\.id))
         let chosen = ids.intersection(picked)
         guard !ids.isEmpty else { return }
         try add(
             SenderAction(
                 id: 0, name: name, choice: chosen.isEmpty ? .keep : .suggested,
-                spared: Array(ids.subtracting(chosen)), notices: true), chosen)
+                spared: Array(ids.subtracting(chosen)), notices: true), chosen, wait: wait)
     }
 
     /// Moves the emails that decisions you made earlier cover.
@@ -259,7 +259,7 @@ extension ReviewService {
         try? apply(board.waiting.filter { book.returned?.contains($0.id) != true })
     }
 
-    private func add(_ new: SenderAction, _ uids: Set<String>) throws {
+    private func add(_ new: SenderAction, _ uids: Set<String>, wait: Bool = true) throws {
         try checkCommandLineTool()
         let old = book
         var a = new
@@ -275,7 +275,7 @@ extension ReviewService {
             throw error
         }
         inFlight.formUnion(uids)
-        if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }, due: Date() + cooldown)) }
+        if !uids.isEmpty { enqueue(.move(a.id, uids.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }, due: Date() + (wait ? cooldown : 0))) }
         settle()
     }
 
@@ -290,6 +290,7 @@ extension ReviewService {
     public func undo(_ id: Int) throws {
         guard let a = book.actions.first(where: { $0.id == id }), !a.undone, !isRestoring(id) else { return }
         try checkCommandLineTool()
+        if a.name == "Old clutter" { stopClearing() }
         // Not started yet: nothing to bring back
         ops.removeAll {
             guard case .move(id, let uids, _) = $0 else { return false }
@@ -414,6 +415,7 @@ extension ReviewService {
         moving = nil
         settle()
         if again { deleteDecided() }
+        if case .move = next[0] { clearAfter(again) }
     }
 
     private func mailbox() throws -> Mailbox {

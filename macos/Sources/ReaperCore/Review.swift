@@ -106,6 +106,25 @@ public struct ReviewItem: Identifiable, Sendable {
     private static let person = Rx(#"[a-z]+[._][a-z]+"#)
     private static let from = Rx(#"^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$"#)
 
+    /// Mailboxes people have, rather than companies, and public bodies.
+    private static let people = Rx(
+        #"@((gmail|googlemail|aol|aim|yahoo|ymail|rocketmail|hotmail|outlook|live|msn|icloud|me|mac|comcast|verizon|att|sbcglobal|pacbell|bellsouth|cox|charter|roadrunner|earthlink|juno|netzero|gmx|mail|proton|protonmail|frontier|optonline|centurylink|windstream)\.(com|net|org)|(\w+\.)?rr\.com|(\w+\.)*yahoo\.\S+)$|\.(gov|mil|edu|us)$|\.k12\.|@\w*(usd|uhsd|isd)\.(org|net)$"#,
+        ignoreCase: true)
+    private static let papers = Rx(
+        #"\breceipt|\binvoice|\bpayment|\bpaid\b|statement|\border(s)? (confirm|number|no\b|#|status|id)|(your|about your|the) .{0,30}\border\b|confirmation|registration|account .{0,12}(created|closed|cancell?ed|information)|has been created|\brefund|\breturn label|\bcase\b ?[#:]|\sv\.\s|\bclass action|\blegal notice|\bcontract\b|\bagreement\b|\bwarranty registration|\bappointment|\bprescription|\btest results?|\bmedical record|\btax (form|return|doc)|\b1099\b|\bw-?2\b|\bpolicy (number|document|renew)|\blease\b|thank you for your"#,
+        ignoreCase: true)
+    private static let passing = Rx(
+        #"\bcode\b|passcode|password|\bpin\b|verif|daily digest|confirm .{0,30}(e-?mail|account|subscription)"#, ignoreCase: true)
+
+    /// Worth a look before deleting with thousands of others: it may be from a
+    /// person, or a receipt or record. Errs towards yes.
+    var deservesALook: Bool {
+        let digest = address.hasSuffix("usps.gov") || address.hasSuffix("usps.com")
+        if !digest, Self.people.matches(address) { return true }
+        if Self.papers.matches(row.subject) { return true }
+        return row.reason == "expired" && !Self.passing.matches(row.subject)
+    }
+
     static func address(_ sender: String) -> String {
         let a = (from.groups(sender)?[2] ?? sender).stripped.lowercased()
         return a.isEmpty ? "(no sender)" : a

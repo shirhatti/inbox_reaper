@@ -249,10 +249,16 @@ struct HomeView: View {
                 note: "One key each: delete or always keep. You're back here after the last one.", button: "Decide \(d.loudest.count.formatted())"
             ) { app.show(.senders, .init(senders: d.loudest)) })
         }
-        if !d.clutter.isEmpty {
+        if !service.clearing.isEmpty {
+            out.append(Job(
+                number: service.clearing.count.formatted(), unit: "to go", title: "Clearing old clutter",
+                note: "Moving to Trash in parts of 500. Keep the app open. Stop leaves the rest in your inbox; each part can be undone on the Decided page.",
+                button: "Stop"
+            ) { service.stopClearing() })
+        } else if !d.clutter.isEmpty {
             out.append(Job(
                 number: d.clutter.count.formatted(), unit: "emails", title: "Clear old clutter",
-                note: "Old delivery updates, statement notices and calendar reminders, and safe suggestions from senders silent for a year. It won't change what arrives.",
+                note: "Old delivery updates and calendar reminders, and safe suggestions from senders silent for a year. Leaves out receipts, statements and mail from people. It won't change what arrives.",
                 button: "Move to Trash", moves: true
             ) { confirm(d.clutter.count) { app.attempt { try service.clearClutter() } } })
         }

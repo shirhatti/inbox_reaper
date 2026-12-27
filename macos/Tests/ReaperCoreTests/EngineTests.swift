@@ -267,6 +267,41 @@ private let mail: [Int: String] = [
         #expect(s.actions[1].error != nil && server.archive[2] != nil && server.trash.isEmpty)
     }
 
+    @Test func clutterGoesInPartsAndLeavesPapersAndPeople() async throws {
+        func look(_ from: String, _ subject: String, _ reason: String = "ai_classified") -> Bool {
+            ReviewItem(ReportRow(uid: "1", operation: "delete", reason: reason, date: .distantPast, sender: from, subject: subject), page: 1, now: Date()).deservesALook
+        }
+        for (from, subject) in [
+            ("ann@pacbell.net", "20 parties"), ("noreply@clinic.example", "Thank you for your payment!"), ("a@school.k12.ca.us", "Hello"),
+            ("x@shop.example", "Pizza Receipt"), ("x@law.example", "Smith v. Jones, Inc."), ("x@bank.example", "Your statement is ready"),
+            ("x@flowers.example", "Here's your order confirmation"),
+        ] { #expect(look(from, subject)) }
+        #expect(look("x@shop.example", "Account Alert.", "expired") && !look("x@shop.example", "Your verification code", "expired"))
+        #expect(!look("news@shop.example", "Today's Deals: 40% off") && !look("digest@usps.gov", "Informed Delivery Daily Digest", "expired"))
+
+        let n = 1200
+        var mail = Dictionary(uniqueKeysWithValues: (1...n).map { ($0, message("Your verification code")) })
+        mail[n + 1] = message("Your verification code", from: "Ann <ann@pacbell.net>")
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        s.stoppedAfter = 365 * 86400
+        try await scan(s, n + 1)
+        #expect(s.dashboard.clutter.count == n)
+        try s.clearClutter()
+        #expect(s.clearing.count == n - 500)
+        while s.actions.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        s.stopClearing()
+        await s.wait()
+        #expect(server.trash.count == 1000 && s.clearing.isEmpty && s.dashboard.clutter.count == 200)
+        // One part is undone alone, and isn't offered again
+        try s.undo(try #require(s.lastAction?.id))
+        await s.wait()
+        #expect(server.trash.count == 500 && s.dashboard.clutter.count == 200)
+        try s.clearClutter()
+        await s.wait()
+        #expect(server.trash.count == 700 && server.inbox.values.contains { $0.contains("pacbell") } && s.unsubscribed.isEmpty)
+    }
+
     @Test func unreadableDatesUseTheArrivalDate() async throws {
         let undated = message("Notes").replacingOccurrences(of: "Mon, 6 Jan 2020 10:00:00 +0000", with: "soon")
         let future = message("Notes").replacingOccurrences(of: "6 Jan 2020", with: "6 Jan 2090")

@@ -80,6 +80,10 @@ public final class ReviewService {
     @ObservationIgnored var chunk = 500
     /// Waits after a lost connection, the last one repeating.
     /// A move the server refused for now is tried again after these.
+    /// Clutter you chose to delete that hasn't been queued yet.
+    public internal(set) var clearing: [String] = []
+    @ObservationIgnored var clearingFailures = 0
+    @ObservationIgnored var clearingPause: Task<Void, Never>?
     @ObservationIgnored var moveDelays: [Duration] = [.seconds(30), .seconds(60), .seconds(120), .seconds(300)]
     @ObservationIgnored var retryDelays: [Duration] = [.seconds(60), .seconds(300), .seconds(900)]
     /// Emails a second lately, for time estimates.

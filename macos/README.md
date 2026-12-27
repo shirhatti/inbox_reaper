@@ -36,6 +36,8 @@ folders (RFC 6154). Sent mail is left out: anything also in Sent, from the accou
 itself, or without a Message-ID is skipped. Undo returns an email to its own folder.
 If the server has trouble listing the archive, the app tries again by itself. Home also
 totals the emails moved to Trash so far, less those put back.
+Old clutter goes to Trash in parts of 500 that can be stopped and undone separately. It
+leaves out anything that looks like a receipt, a statement or mail from a person.
 
 Everything works from the keyboard; each page lists its keys at the bottom. D accepts a
 sender's suggestions without asking. Each delete starts 30 seconds after its decision,
