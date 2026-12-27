@@ -163,6 +163,11 @@ public struct UnsubscribeSender: Identifiable, Sendable {
     public var links = Unsubscribe()
     /// The one-click link of the newest email that has one, and that email.
     var oneClick: (link: String, uid: String, date: Date)?
+    /// Likewise the newest link that asks for an email, and the newest web page.
+    var mail: (link: String, uid: String, date: Date)?
+    var web: (link: String, uid: String, date: Date)?
+    public var email: UnsubscribeEmail? { mail.flatMap { UnsubscribeEmail($0.link) } }
+    public var page: URL? { web.flatMap { URL(string: $0.link) } }
     public internal(set) var state = UnsubscribeState.manual
     public var canSend: Bool { oneClick != nil }
     public var name: String {
@@ -188,6 +193,12 @@ public struct UnsubscribeSender: Identifiable, Sendable {
                     s.oneClick.map({ $0.date < r.date }) ?? true
                 {
                     s.oneClick = (l, r.uid, r.date)
+                }
+                if let l = u.https.first(where: { Unsubscribe.kind($0) == "https" }), s.web.map({ $0.date < r.date }) ?? true {
+                    s.web = (l, r.uid, r.date)
+                }
+                if let l = u.mailto.first(where: { UnsubscribeEmail($0) != nil }), s.mail.map({ $0.date < r.date }) ?? true {
+                    s.mail = (l, r.uid, r.date)
                 }
                 // Re-checked: rows are files on disk
                 for l in u.https where Unsubscribe.kind(l) == "https" && !s.links.https.contains(l) && s.links.https.count < 4 {

@@ -62,10 +62,14 @@ public enum Provider: String, Codable, Sendable {
 
     public var server: MailServer {
         switch self {
-        case .gmail: MailServer(host: "imap.gmail.com")
-        case .outlook: MailServer(host: "outlook.office365.com")
+        case .gmail: MailServer(host: "imap.gmail.com", smtp: SMTPServer(host: "smtp.gmail.com"))
+        case .outlook: 
+            MailServer(
+                host: "outlook.office365.com",
+                smtp: SMTPServer(host: "smtp-mail.outlook.com", port: 587, security: .startTLS))
         // imap.aol.com shows only 10,000 emails per folder; this one is for reading them all
-        case .aol: MailServer(host: "export.imap.aol.com", password: true)
+        case .aol: 
+            MailServer(host: "export.imap.aol.com", password: true, smtp: SMTPServer(host: "smtp.aol.com"))
         }
     }
 

@@ -117,7 +117,8 @@ public final class ReviewService {
     nonisolated public static func commandLineToolIsRunning() -> Bool {
         let p = Process()
         p.executableURL = URL(filePath: "/usr/bin/pgrep")
-        p.arguments = ["-f", "inbox-reaper serve"]
+        // The brackets stop this from matching another pgrep doing the same check
+        p.arguments = ["-f", "inbox-reaper [s]erve"]
         p.standardOutput = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return false }
         p.waitUntilExit()

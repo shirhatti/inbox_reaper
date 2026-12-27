@@ -5,6 +5,9 @@ import SwiftUI
 struct UnsubscribeView: View {
     let service: ReviewService
     @State private var senders: [UnsubscribeSender] = []
+    /// Waiting for permission to email this sender.
+    @State private var asking: UnsubscribeSender?
+    @State private var remember = false
     /// Titles of the closed sections, one a line.
     @AppStorage("unsubscribeCollapsed") private var collapsed = ""
 
@@ -33,8 +36,8 @@ struct UnsubscribeView: View {
             pick("Held back", "You might miss other mail from these senders, so the app leaves them to you.") {
                 if case .held = $0 { true } else { false }
             },
-            pick("Unsubscribed", "It can take a few days for emails to stop.") { $0 == .done },
-            pick("Can't be done automatically", "These senders need you to use their web page or send an email.") { $0 == .manual },
+            pick("Unsubscribed", "It can take a few days for emails to stop.") { $0 == .done || $0 == .emailed },
+            pick("Can't be done automatically", "These senders want an email, or a visit to their web page.") { $0 == .manual },
         ].filter { !$0.senders.isEmpty }
     }
 
@@ -45,6 +48,7 @@ struct UnsubscribeView: View {
                 Toggle("Unsubscribe automatically when I delete a sender's emails", isOn: $service.unsubscribesByItself)
                 Text("Undo within 10 seconds of the delete to stay subscribed. After that, Undo only brings the emails back.")
                     .font(.callout).foregroundStyle(.secondary)
+                Toggle("Send unsubscribe emails without asking me first", isOn: $service.sendsWithoutAsking)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -83,6 +87,19 @@ struct UnsubscribeView: View {
         }
         .navigationTitle("Unsubscribe")
         .task(id: service.unsubscribeVersion) { senders = service.unsubscribeSenders() }
+        .alert(
+            "Let Inbox Reaper send emails for you?", isPresented: .init(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+            presenting: asking
+        ) { s in
+            Button("Send") {
+                if remember { service.sendsWithoutAsking = true }
+                service.sendUnsubscribeEmail(s)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { s in
+            Text("This sends an email from \(service.email) to \(s.email?.to ?? s.address), asking to unsubscribe. The wording comes from \(s.name)'s own unsubscribe link.\n\nSubject: \((s.email?.subject ?? "").prefix(80))")
+        }
+        .dialogSuppressionToggle("Don't ask again for this account", isSuppressed: $remember)
     }
 
     private func row(_ s: UnsubscribeSender) -> some View {
@@ -95,7 +112,7 @@ struct UnsubscribeView: View {
             .help(s.address)
             Spacer()
             switch s.state {
-            case .sending, .done: EmptyView()
+            case .sending, .done, .emailed: EmptyView()
             case .ready, .held: Button("Unsubscribe") { service.unsubscribe([s]) }
             case .failed:
                 if s.canSend { Button("Try Again") { service.unsubscribe([s]) } }
@@ -105,7 +122,7 @@ struct UnsubscribeView: View {
         }
         .padding(.vertical, 2)
         .contextMenu {
-            if s.state != .done, s.state != .sending {
+            if ![.done, .emailed, .sending].contains(s.state) {
                 Button("Mark as Unsubscribed") { service.markUnsubscribed(s) }
             }
         }
@@ -115,6 +132,7 @@ struct UnsubscribeView: View {
         switch s.state {
         case .failed(let why), .held(let why): why
         case .sending: "Unsubscribing…"
+        case .emailed: "Asked by email"
         default: s.address
         }
     }
@@ -122,7 +140,7 @@ struct UnsubscribeView: View {
     @ViewBuilder private func icon(_ state: UnsubscribeState) -> some View {
         switch state {
         case .sending: ProgressView().controlSize(.small)
-        case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Unsubscribed")
+        case .done, .emailed: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Unsubscribed")
         case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).accessibilityLabel("Didn't work")
         case .held: Image(systemName: "hand.raised.fill").foregroundStyle(.orange).accessibilityLabel("Held back")
         case .ready, .manual: Image(systemName: "envelope").foregroundStyle(.secondary).accessibilityLabel("Not unsubscribed")
@@ -130,10 +148,14 @@ struct UnsubscribeView: View {
     }
 
     @ViewBuilder private func page(_ s: UnsubscribeSender) -> some View {
-        if let l = s.links.https.first, let url = URL(string: l) {
-            Link("Open Page", destination: url).help(l)
-        } else if let l = s.links.mailto.first, let url = URL(string: l) {
-            Link("Write Email", destination: url).help(l)
+        if let url = s.page {
+            Link("Open Page", destination: url).help(url.absoluteString)
+        } else if let mail = s.email {
+            Button("Send Email") {
+                remember = false
+                if service.sendsWithoutAsking { service.sendUnsubscribeEmail(s) } else { asking = s }
+            }
+            .help("Sends an unsubscribe email to \(mail.to)")
         }
     }
 }

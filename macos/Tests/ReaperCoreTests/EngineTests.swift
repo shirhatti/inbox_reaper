@@ -426,6 +426,64 @@ private let mail: [Int: String] = [
         #expect(sent.links.isEmpty && state(s, shop) == .held("Also sends mail worth keeping"))
     }
 
+    @Test func sendsTheUnsubscribeEmailOnlyWhenAsked() async throws {
+        let smtp = try await FakeSMTP()
+        let server = try await FakeIMAP(mail.mapValues {
+            $0.replacingOccurrences(of: "<https://shop.example/u>", with: "<mailto:out@shop.example?subject=Stop%20%C3%A9&cc=x@y.example&body=a%0D%0A.%0D%0Ab>")
+        })
+        server.smtp = SMTPServer(host: "127.0.0.1", port: smtp.port, security: .none)
+        let home = newHome()
+        let s = try service(server, home: home)
+        try await scan(s)
+        try s.decide(shop, .everything)
+        await s.wait()
+        #expect(state(s, shop) == .manual && smtp.lines.isEmpty && !s.sendsWithoutAsking)
+
+        smtp.refuse = "AUTH"
+        let sender = try #require(s.unsubscribeSenders().first { $0.address == shop })
+        s.sendUnsubscribeEmail(sender)
+        #expect(state(s, shop) == .sending)
+        await s.wait()
+        #expect(state(s, shop) == .failed("Couldn't send the email. The mail server rejected the sign-in. Sign in again in Settings."))
+        smtp.refuse = "RCPT"
+        s.sendUnsubscribeEmail(sender)
+        await s.wait()
+        #expect(state(s, shop) == .failed("Couldn't send the email. The mail server refused it: No such mailbox"))
+        #expect(!smtp.lines.contains("DATA"))
+
+        smtp.refuse = nil
+        s.sendUnsubscribeEmail(sender)
+        await s.wait()
+        #expect(state(s, shop) == .emailed && s.unsubscribeNote(s.actions[0]) == "Asked to unsubscribe")
+        let sent = smtp.lines
+        let auth = Data("user=me@example.com\u{1}auth=Bearer token\u{1}\u{1}".utf8).base64EncodedString()
+        #expect(sent.contains("AUTH XOAUTH2 \(auth)") && sent.contains("MAIL FROM:<me@example.com>"))
+        #expect(sent.filter { $0.hasPrefix("RCPT") }.allSatisfy { $0 == "RCPT TO:<out@shop.example>" })
+        #expect(sent.contains("To: <out@shop.example>") && sent.contains("Subject: =?utf-8?B?\(Data("Stop é".utf8).base64EncodedString())?="))
+        #expect(sent.contains(Data("a\r\n.\r\nb".utf8).base64EncodedString()))
+        #expect(!sent.contains { $0.contains("y.example") })
+        #expect(state(try service(server, home: home), shop) == .emailed)
+    }
+
+    @Test func readsOnlyPlainUnsubscribeAddresses() {
+        #expect(UnsubscribeEmail("mailto:a+b@x.example") != nil)
+        #expect(UnsubscribeEmail("mailto:a@x.example")?.subject == "unsubscribe")
+        for bad in ["mailto:a@x.example,b@y.example", "mailto:a@x.example%0D%0ARCPT%20TO:b", "mailto:a%3E@x.example", "mailto:a@x.example?subject=hi%0D%0ABcc:%20b@y.example",
+            "mailto:a@x.example%0A", "https://x.example/a@b"] {
+            #expect(UnsubscribeEmail(bad) == nil, "\(bad)")
+        }
+        let long = UnsubscribeEmail("mailto:a@x.example?subject=" + String(repeating: "x", count: 1900))!.message(from: "me@example.com")
+        #expect(long.components(separatedBy: "\r\n").allSatisfy { $0.utf8.count < 998 })
+    }
+
+    /// Greets the real servers without signing in, so nothing can be sent.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["REAPER_LIVE"] != nil), arguments: [Provider.gmail, .outlook, .aol])
+    func realServersOfferTheSignInWeUse(_ p: Provider) async throws {
+        let c = SMTPConnection(p.server.smtp!)
+        defer { c.close() }
+        #expect(try await c.open().contains(p.usesAppPassword ? "PLAIN" : "XOAUTH2"))
+    }
+
     @Test func oneClickNeverReachesThisMacOrItsNetwork() async {
         for link in ["https://127.0.0.1/u", "https://localhost/u", "https://192.168.1.1/u", "https://10.0.0.1/u",
             "https://169.254.169.254/u", "https://[::1]/u", "https://[::ffff:10.0.0.1]/u", "https://[fd00::1]/u"] {

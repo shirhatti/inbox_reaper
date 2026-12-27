@@ -16,6 +16,7 @@ final class FakeIMAP: @unchecked Sendable {
     var uidplus = true
     var password: String?  // sign in with this instead of a token
     var marksTrash = true
+    var smtp: SMTPServer?
     var dropFetches = 0  // close the connection on this many FETCHes
     private var flagged: Set<Int> = []
     private var listener: NWListener!
@@ -43,7 +44,7 @@ final class FakeIMAP: @unchecked Sendable {
     }
 
     var mailbox: Mailbox {
-        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil), user: "me@example.com") { _ in "token" }
+        Mailbox(server: MailServer(host: "127.0.0.1", port: port, tls: false, password: password != nil, smtp: smtp), user: "me@example.com") { _ in "token" }
     }
 
     func seen(_ prefix: String) -> [String] { lock.withLock { commands.filter { $0.contains(prefix) } } }

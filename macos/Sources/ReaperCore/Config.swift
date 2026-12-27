@@ -49,6 +49,8 @@ public struct Config: Codable, Sendable {
     public var paused: Bool?
     /// Unsubscribes from senders you delete unless false. Optional, as above.
     public var autoUnsubscribe: Bool?
+    /// You let the app send unsubscribe emails without asking. Optional, as above.
+    public var sendsWithoutAsking: Bool?
     public var keywords: [String] = []
     public var whitelist: [String] = []
     public var importantExtensions = [".pdf", ".doc", ".docx"]

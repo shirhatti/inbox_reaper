@@ -7,7 +7,10 @@ public struct MailServer: Sendable {
     public var tls = true
     /// Takes an app password rather than an OAuth token.
     public var password = false
-    public init(host: String, port: UInt16 = 993, tls: Bool = true, password: Bool = false) {
+    /// Where the account sends from.
+    public var smtp: SMTPServer?
+    public init(host: String, port: UInt16 = 993, tls: Bool = true, password: Bool = false, smtp: SMTPServer? = nil) {
+        self.smtp = smtp
         self.host = host
         self.port = port
         self.tls = tls
@@ -213,6 +216,12 @@ public actor Mailbox {
         connection?.close()
         connection = nil
         opened = nil
+    }
+
+    /// Sends an email from this account, on a connection of its own.
+    func send(_ mail: UnsubscribeEmail) async throws {
+        guard let smtp = server.smtp else { throw ReaperError("This account can't send email") }
+        try await SMTPConnection(smtp).send(mail, from: user, secret: try await token(user), password: server.password)
     }
 
     /// Runs `body` after every earlier operation, reconnecting once if needed.

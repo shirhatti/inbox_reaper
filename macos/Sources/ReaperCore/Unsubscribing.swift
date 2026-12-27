@@ -3,6 +3,8 @@ import Foundation
 /// A line of `unsubscribed.jsonl`; the last one for an address counts.
 struct UnsubscribeResult: Codable, Sendable {
     static let confirmed = "confirmed on the web page"
+    static let emailed = "emailed"
+    static let notSent = "email not sent: "
     var address: String
     var name: String
     var host: String
@@ -12,10 +14,11 @@ struct UnsubscribeResult: Codable, Sendable {
     var result: String
     var at = Date()
 
-    var succeeded: Bool { result == Self.confirmed || (result.count == 3 && result.hasPrefix("2")) }
+    var succeeded: Bool { result == Self.confirmed || result == Self.emailed || (result.count == 3 && result.hasPrefix("2")) }
 
     var problem: String {
         switch result {
+        case let r where r.hasPrefix(Self.notSent): "Couldn't send the email. " + r.dropFirst(Self.notSent.count)
         case "404", "410": "The unsubscribe link no longer works"
         case let r where r.count == 3 && r.hasPrefix("3"): "Their website didn't confirm it. Finish on their page."
         case let r where r.count == 3 && r.hasPrefix("4"): "Their website refused. Try their page."
@@ -29,6 +32,8 @@ struct UnsubscribeResult: Codable, Sendable {
 public enum UnsubscribeState: Sendable, Equatable {
     case sending
     case done
+    /// An email asking to unsubscribe was sent.
+    case emailed
     case failed(String)
     /// Could be done, but you might miss this sender's other mail.
     case held(String)
@@ -131,7 +136,7 @@ extension ReviewService {
 
     private func state(of s: UnsubscribeSender, kept: Int) -> UnsubscribeState {
         if unsubscribing.contains(s.address) { return .sending }
-        if let r = unsubscribed[s.address] { return r.succeeded ? .done : .failed(r.problem) }
+        if let r = unsubscribed[s.address] { return r.result == UnsubscribeResult.emailed ? .emailed : r.succeeded ? .done : .failed(r.problem) }
         guard s.oneClick != nil else { return .manual }
         if book.decisions[s.address] == .keep { return .held("You always keep this sender") }
         let domain = s.address.rpartition("@").1
@@ -163,6 +168,25 @@ extension ReviewService {
     /// Unsubscribes because you asked, whatever the state.
     public func unsubscribe(_ senders: [UnsubscribeSender]) { send(senders, after: .zero) { true } }
 
+    public var sendsWithoutAsking: Bool {
+        get { config.sendsWithoutAsking == true }
+        set { config.sendsWithoutAsking = newValue }
+    }
+
+    /// Sends the email the sender's own link asks for, from this account.
+    /// Only for a click, with your permission: see `sendsWithoutAsking`.
+    public func sendUnsubscribeEmail(_ s: UnsubscribeSender) {
+        guard let mail = s.email, let link = s.mail, unsubscribing.insert(s.address).inserted else { return }
+        let key = UUID()
+        leaving[key] = Task {
+            do {
+                try await connect().send(mail)
+                record(s, UnsubscribeResult.emailed, link)
+            } catch { record(s, UnsubscribeResult.notSent + error.localizedDescription, link) }
+            leaving[key] = nil
+        }
+    }
+
     private func send(_ senders: [UnsubscribeSender], after delay: Duration, if stillWanted: @escaping @MainActor () -> Bool) {
         let todo = senders.filter { $0.oneClick != nil && !unsubscribing.contains($0.address) }
         guard !todo.isEmpty else { return }
@@ -177,7 +201,7 @@ extension ReviewService {
                     func next() { if let s = rest.popFirst() { group.addTask { (s, await request(s.oneClick!.link)) } } }
                     for _ in 0..<4 { next() }
                     for await (s, result) in group {
-                        record(s, result)
+                        record(s, result, s.oneClick!)
                         next()
                     }
                 }
@@ -187,9 +211,9 @@ extension ReviewService {
         }
     }
 
-    private func record(_ s: UnsubscribeSender, _ result: String) {
+    private func record(_ s: UnsubscribeSender, _ result: String, _ used: (link: String, uid: String, date: Date)) {
         let r = UnsubscribeResult(
-            address: s.address, name: s.name, host: URL(string: s.oneClick!.link)?.host() ?? "", uid: s.oneClick!.uid, result: result)
+            address: s.address, name: s.name, host: URL(string: used.link)?.host() ?? "", uid: used.uid, result: result)
         try? JSON.append(r, to: files.unsubscribed)
         unsubscribed[s.address] = r
         unsubscribing.remove(s.address)
@@ -206,6 +230,6 @@ extension ReviewService {
     public func unsubscribeNote(_ a: SenderAction) -> String? {
         guard let address = a.address, a.choice != .keep else { return nil }
         if unsubscribing.contains(address) { return "Unsubscribing…" }
-        return unsubscribed[address].map { $0.succeeded ? "Unsubscribed" : "Couldn't unsubscribe" }
+        return unsubscribed[address].map { $0.result == UnsubscribeResult.emailed ? "Asked to unsubscribe" : $0.succeeded ? "Unsubscribed" : "Couldn't unsubscribe" }
     }
 }
