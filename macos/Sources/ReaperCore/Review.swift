@@ -125,6 +125,28 @@ public struct ReviewItem: Identifiable, Sendable {
         return row.reason == "expired" && !Self.passing.matches(row.subject)
     }
 
+    private static let networks = Rx(
+        #"[@.](facebook|facebookmail|twitter|linkedin|pinterest|instagram|tumblr|myspace|classmates|tagged|hi5|foursquare|flickr|youtube|quora|meetup|nextdoor|zynga)\.com$|@plus\.google\.com$"#)
+    private static let message = Rx(#"\bmessage|\binbox\b|\bwrote\b|\bphoto album"#, ignoreCase: true)
+
+    /// Judged on what it says, and nothing about money, orders, security or
+    /// records, nor a message somebody sent through a website.
+    var isRoutine: Bool {
+        (row.isDelete || ["ai_classified", "combiner", "fast_path"].contains(row.reason))
+            && !Self.sensitive.contains(category) && category != "orders" && !Self.message.matches(row.subject)
+    }
+
+    /// Whether a sender's emails are notifications or ads throughout: an automatic
+    /// address, hardly anything that isn't routine, and either a social network or
+    /// mostly social, promotional or already found to be junk. Errs towards no.
+    static func isBulk(_ address: String, _ items: [ReviewItem]) -> Bool {
+        guard !people.matches(address), automated.matches(address.components(separatedBy: "@")[0]) else { return false }
+        guard 10 * items.count(where: { !$0.isRoutine }) <= items.count else { return false }
+        if networks.matches(address) { return true }
+        let junk = items.count { $0.row.isDelete || ["social", "promotions", "surveys"].contains($0.category) }
+        return 2 * junk >= items.count
+    }
+
     static func address(_ sender: String) -> String {
         let a = (from.groups(sender)?[2] ?? sender).stripped.lowercased()
         return a.isEmpty ? "(no sender)" : a

@@ -512,6 +512,92 @@ private let mail: [Int: String] = [
         #expect(server.inbox.keys.sorted() == [11, 13] && d.clutter.isEmpty && s.board.biggest.isEmpty && s.unsubscribed.isEmpty)
     }
 
+    @Test func yourKeepListsStopEveryDelete() async throws {
+        let mail = [
+            1: message("Hello", from: "Firm <a@mail.firm.example>"), 2: message("Hello", body: "About Case 12-345, as agreed"),
+            3: message("CASE 12-345"), 4: message("Hello"),
+        ]
+        let server = try await FakeIMAP(mail)
+        let home = newHome()
+        let s = try service(server, home: home)
+        try await scan(s, 4)
+        s.config.whitelist = ["firm.example"]
+        s.config.keywords = ["case 12-345"]
+        for a in Set(s.items.values.map(\.address)) { try s.decide(a, .everything) }
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [1, 2, 3] && s.trashed == 1)
+
+        // Quit before the count was saved: it's put right on opening
+        for i in s.state.batches.indices { s.state.batches[i].deleted = 0 }
+        try JSON.encoder().encode(s.state).write(to: AccountFiles(home: home, email: "me@example.com").state)
+        #expect(try service(server, home: home).trashed == 1)
+    }
+
+    @Test func questsFollowTheMail() async throws {
+        #expect(Quest(done: 0, left: 0).isComplete && Quest(done: 0, left: 5).level == 0)
+        #expect(Quest(done: 999, left: 1).level == 3 && Quest(done: 1, left: 0).level == 4 && Quest(done: 1, left: 0.4, enough: 0.5).progress == 1)
+        #expect([0, 100, 249, 18_210, 99_999].map(Quest.milestone) == [100, 250, 250, 25_000, 100_000])
+
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s)
+        for id in ["11", "13"] { s.items[id]!.isNotice = true }
+        s.refresh()
+        let d = s.dashboard
+        #expect(d.space == nil && d.search == Quest(done: 4, left: 2) && d.junk(trashed: 6).progress == 0.75)
+        await s.loadStorage()
+        #expect(s.dashboard.space.map { $0.left > 0 && $0.done > $0.left } == true)
+        // Keeping them settles it too
+        try s.decideNotices(shown: s.board.notices, picked: [])
+        #expect(s.dashboard.search.isComplete && s.dashboard.junk(trashed: 0).isComplete && server.inbox.count == 6)
+        let days = [IncomingRate.Day(date: Date(), arrived: 8, stayed: 2)]
+        #expect(s.dashboard.quiet(IncomingRate(days: days)).done == 6)
+    }
+
+    @Test func judgesOldSendersAsAWhole() async throws {
+        func group(_ from: String, _ subjects: [String], op: String = "keep", reason: String = "ai_classified") -> [ReviewItem] {
+            ReviewItem.build(subjects.enumerated().map {
+                ReportRow(uid: "\($0)", operation: op, reason: reason, date: Date(timeIntervalSince1970: 1.4e9), sender: from, subject: $1)
+            }, page: 1)
+        }
+        func bulk(_ from: String, _ subjects: [String], op: String = "keep", reason: String = "ai_classified") -> Bool {
+            let g = group(from, subjects, op: op, reason: reason)
+            return ReviewItem.isBulk(g[0].address, g)
+        }
+        let posts = ["Ann is on the site", "Bob has a birthday", "What you missed"]
+        #expect(bulk("notification+x@facebookmail.com", posts) && !bulk("updates@club.example", posts))
+        #expect(bulk("news@shop.example", ["50% off", "Big sale", "Hello"]) && bulk("news@club.example", posts, op: "delete"))
+        #expect(!bulk("ann.lee@shop.example", ["50% off", "Big sale"]) && !bulk("news.fan@aol.com", ["50% off"]))
+        #expect(!bulk("alerts@bank.example", ["Your statement", "Free transfer sale"]))
+        #expect(!bulk("news@shop.example", ["50% off"], reason: "whitelist"))
+        #expect(!group("notify@linkedin.com", ["Ann sent you a message"])[0].isRoutine)
+
+        // A sender with 20 old emails, one of which matters
+        var mail: [Int: String] = [:]
+        for n in 1...19 { mail[n] = message("Ann commented on post \(n)", from: "Site <notify@site.example>") }
+        mail[20] = message("Your receipt", from: "Site <notify@site.example>")
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 20)
+        for id in s.items.keys {
+            s.items[id]!.row.operation = "keep"
+            s.items[id]!.row.reason = "ai_classified"
+        }
+        s.stoppedAfter = -1e9
+        s.refresh()
+        let g = try #require(s.board.old.first)
+        #expect(s.board.old.count == 1 && g.isBulk && g.items.count == 20 && g.suggested.count == 19 && !g.suggested.contains("20"))
+        #expect(s.dashboard.oldBulk == 1 && s.dashboard.oldEmails == 19)
+        // Cut short: what you picked is still waiting, and nothing else is
+        s.cooldown = 3600
+        try s.decide(g.address, .suggested, picked: g.suggested)
+        s.inFlight = []
+        s.refresh()
+        #expect(s.board.old.isEmpty && Set(s.board.waiting.map(\.id)) == g.suggested)
+        try s.undo(s.lastAction!.id)
+        #expect(s.board.waiting.isEmpty && s.board.old.first?.suggested == g.suggested && server.inbox.count == 20)
+    }
+
     @Test func gathersOldNoticesOnly() async throws {
         let f = ISO8601DateFormatter()
         func item(_ subject: String, days: Double = 60, reason: String = "ai_classified") throws -> ReviewItem {

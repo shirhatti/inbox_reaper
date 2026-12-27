@@ -23,6 +23,8 @@ public struct SenderAction: Codable, Sendable, Identifiable {
     var replaced: Choice?  // the sender's earlier decision
     var pages: [Int] = []  // pages in review at the time
     var spared: [String] = []  // suggested emails you chose to keep
+    /// Emails you chose that weren't suggested, so a failed move isn't the end of them.
+    var picked: [String]?
     /// Emails the last look before a delete refused to move.
     public var held: [String] = []
     public var moved: [Moved] = []
@@ -57,6 +59,8 @@ public struct SenderGroup: Identifiable, Sendable {
     var impact = 0.0
     /// Nothing for over a year, so deciding changes nothing about what arrives.
     public var stopped = false
+    /// Notifications or ads throughout, so nearly all of them are suggested.
+    public var isBulk = false
     public var id: String { address }
 }
 
@@ -66,6 +70,9 @@ public struct SenderBoard: Sendable {
     public var senders: [SenderGroup] = []
     /// Suggested emails from senders that stopped emailing you over a year ago.
     public var stopped: [ReviewItem] = []
+    /// Senders that stopped but left many emails, those with most first. What's
+    /// suggested here goes by the sender as a whole, not email by email.
+    public var old: [SenderGroup] = []
     /// The suggested email of each sender still active that has just one.
     public var oneOffs: [ReviewItem] = []
     /// Delivery updates, statement notices and calendar reminders over 30 days old.
@@ -97,6 +104,10 @@ extension ReviewService {
     /// Reads a page's emails that haven't been deleted.
     func load(_ page: Int) {
         let gone = Set(rows(page, "deleted.jsonl").map(\.uid))
+        // Quitting during a move leaves the page's count behind
+        if let i = state.batches.firstIndex(where: { $0.id == page }), state.batches[i].deleted != gone.count {
+            state.batches[i].deleted = gone.count
+        }
         for i in ReviewItem.build(rows(page).filter { !gone.contains($0.uid) }, page: page) {
             items[i.id] = i
             looks[i.id] = nil
@@ -112,6 +123,7 @@ extension ReviewService {
         let handled = handled
         let now = Date()
         let old = now - 30 * 86400
+        let picked = book.actions.reduce(into: Set<String>()) { if !$1.undone { $0.formUnion($1.picked ?? []) } }
         var groups: [String: SenderGroup] = [:]
         var next = SenderBoard()
         for i in items.values where !inFlight.contains(i.id) {
@@ -121,7 +133,7 @@ extension ReviewService {
             switch book.decisions[i.address] {
             case .keep: break
             case .everything: if open { next.waiting.append(i) }
-            case .suggested: if suggested { next.waiting.append(i) }
+            case .suggested: if suggested || open && picked.contains(i.id) { next.waiting.append(i) }
             case nil:
                 groups[i.address, default: SenderGroup(address: i.address, name: i.name, items: [])].items.append(i)
                 if suggested { groups[i.address]!.suggested.insert(i.id) }
@@ -146,6 +158,8 @@ extension ReviewService {
             return x != y ? x > y : a.suggested.count != b.suggested.count ? a.suggested.count > b.suggested.count
                 : a.items.count != b.items.count ? a.items.count > b.items.count : a.id < b.id
         }
+        next.old = next.senders.filter { $0.stopped && $0.items.count >= Self.manyEmails }.map(asAWhole)
+            .sorted { $0.items.count != $1.items.count ? $0.items.count > $1.items.count : $0.id < $1.id }
         next.oneOffs = next.senders.filter { !$0.stopped && $0.suggested.count == 1 }
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.notices.sort(by: newest)
@@ -161,6 +175,7 @@ extension ReviewService {
         next.stopped = next.senders.filter(\.stopped)
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.suggestions = next.senders.reduce(0) { $0 + ($1.stopped ? 0 : $1.suggested.count) }
+        boardVersion += 1
         board = next
     }
 
@@ -190,6 +205,21 @@ extension ReviewService {
         try saveBook()
     }
 
+    /// An old sender with fewer emails than this isn't worth a decision of its own.
+    static let manyEmails = 20
+
+    /// Suggests an old sender's emails by what it sends. One old notification can
+    /// look worth keeping; thousands of them aren't. Anything that may be from a
+    /// person, or a receipt or record, is left out whoever sent it.
+    private func asAWhole(_ g: SenderGroup) -> SenderGroup {
+        var g = g
+        g.isBulk = ReviewItem.isBulk(g.address, g.items)
+        g.suggested = Set(g.items.filter {
+            (g.isBulk ? $0.isRoutine : g.suggested.contains($0.id) && $0.tier == .low) && !deservesALook($0)
+        }.map(\.id))
+        return g
+    }
+
     // MARK: deciding
 
     /// Decides a sender. `picked` replaces the suggested emails with your own
@@ -201,7 +231,8 @@ extension ReviewService {
         try add(
             SenderAction(
                 id: 0, address: address, name: g.name, choice: choice,
-                spared: choice == .suggested ? Array(g.suggested.subtracting(chosen)) : []),
+                spared: choice == .suggested ? Array(g.suggested.subtracting(chosen)) : [],
+                picked: choice == .suggested ? Array(chosen.subtracting(g.suggested)) : nil),
             choice == .keep ? [] : choice == .everything ? all : chosen)
     }
 

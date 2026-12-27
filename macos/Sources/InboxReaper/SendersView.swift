@@ -8,6 +8,7 @@ struct SendersView: View {
 
     enum Scope: String, CaseIterable, Identifiable {
         case suggested = "Suggested"
+        case old = "Old Senders"
         case all = "All Senders"
         var id: String { rawValue }
     }
@@ -22,6 +23,7 @@ struct SendersView: View {
         /// Only these senders.
         var senders: [String]?
         var pile: String?
+        var old = false
     }
     var focus = Focus()
 
@@ -87,9 +89,11 @@ struct SendersView: View {
         }
         .sheet(item: $reading) { ReadView(service: service, item: $0) }
         .onAppear {
-            selection = selection ?? focus.pile ?? senders.first?.id
+            if focus.old { scope = .old }
+            selection = selection ?? focus.pile ?? self.senders.first?.id
             listFocused = true
         }
+        .onChange(of: scope) { selection = self.senders.first?.id }
     }
 
     // MARK: data
@@ -100,6 +104,7 @@ struct SendersView: View {
 
     private var senders: [SenderGroup] {
         if let only = focus.senders { return service.board.senders.filter { only.contains($0.address) } }
+        if scope == .old { return service.board.old.filter { search.isEmpty || $0.items.contains(where: matches) } }
         return service.board.senders.filter { g in
             (scope == .all || !g.stopped && g.suggested.count > 1) && (search.isEmpty || g.items.contains(where: matches))
         }
@@ -217,6 +222,11 @@ struct SendersView: View {
     /// What the next few decisions are worth, as nobody wants to decide them all.
     private var headline: String {
         if let only = focus.senders { return "\(senders.count.formatted()) of \(only.count.formatted()) left to decide" }
+        if scope == .old {
+            let old = service.board.old
+            let n = old.reduce(0) { $0 + $1.items.count }
+            return old.isEmpty ? "No old senders left to decide" : "\(old.count.formatted()) old sender\(old.count == 1 ? "" : "s") left \(n.formatted()) emails. Clearing them frees space but won't cut new mail"
+        }
         let active = service.board.senders.filter { !$0.stopped && $0.suggested.count > 1 }
         let total = active.reduce(0) { $0 + $1.perMonth }
         guard !active.isEmpty else { return service.board.suggestions == 0 ? "Nothing to decide" : "Only one-off emails left to decide" }
@@ -246,7 +256,9 @@ struct SendersView: View {
 
     private func list(_ senders: [SenderGroup], _ oneOffs: [ReviewItem]) -> some View {
         List(selection: $selection) {
-            ForEach(senders) { SenderRow(group: $0).tag($0.id) }
+            ForEach(senders) { g in
+                if scope == .old, focus.senders == nil { OldSenderRow(group: g, size: service.size(g.items)).tag(g.id) } else { SenderRow(group: g).tag(g.id) }
+            }
             if !oneOffs.isEmpty { GroupRow(
                 count: oneOffs.count, title: "One-off emails", note: "Senders with a single suggestion, to decide together").tag(Self.oneOffs) }
             if !stopped.isEmpty {
@@ -341,7 +353,7 @@ struct SendersView: View {
         } else if let g = senders.first(where: { $0.id == selection }) {
             let picked = ticked(g)
             VStack(spacing: 0) {
-                header(g.name, g.name == g.address ? nil : g.address) {
+                header(g.name, scope == .old ? "\(g.address)\n\(OldSenderRow.advice(g))" : g.name == g.address ? nil : g.address) {
                     Button("Delete \(picked.count.formatted()) \(picked == g.suggested ? "Suggested" : "Ticked")", role: .destructive) { decide(g, .suggested) }
                         .buttonStyle(.borderedProminent).tint(.red)
                         .disabled(picked.isEmpty)
@@ -399,7 +411,7 @@ struct SenderRow: View {
                     Text(group.suggested.isEmpty ? "\(kept.formatted()) emails" : "\(group.suggested.count.formatted()) of \(group.items.count.formatted()) suggested")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text(samples(shown)).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                Text(Self.samples(shown)).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
         }
         .padding(.vertical, 4)
@@ -407,10 +419,52 @@ struct SenderRow: View {
     }
 
     /// Up to three different subjects.
-    private func samples(_ items: [ReviewItem]) -> String {
+    static func samples(_ items: [ReviewItem]) -> String {
         var seen: [String] = []
         for i in items where seen.count < 3 && !i.row.subject.isEmpty && !seen.contains(i.row.subject) { seen.append(i.row.subject) }
         return seen.isEmpty ? "(no subject)" : seen.joined(separator: "  ·  ")
+    }
+}
+
+/// A sender that stopped, by how much it left behind.
+struct OldSenderRow: View {
+    let group: SenderGroup
+    let size: Int
+
+    static func advice(_ g: SenderGroup) -> String {
+        if g.isBulk {
+            let rest = g.items.count - g.suggested.count
+            return "Notifications or ads throughout." + (rest > 0 ? " \(rest.formatted()) worth a look start\(rest == 1 ? "s" : "") unticked." : "")
+        }
+        return g.suggested.isEmpty ? "Worth a look: nothing here is clearly junk." : "Worth a look: only the clear junk is ticked."
+    }
+
+    private var years: String {
+        let y = Calendar.current
+        let (a, b) = (y.component(.year, from: group.items.last!.row.date), y.component(.year, from: group.items[0].row.date))
+        return a == b ? "\(a)" : "\(a)–\(b)"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(group.items.count.formatted()).font(.title3.weight(.semibold)).monospacedDigit()
+                Text(size > 0 ? size.formatted(.byteCount(style: .file)) : "emails").font(.caption2).foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 52, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(group.name).fontWeight(.medium).lineLimit(1)
+                    Text(years).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                    Text(group.isBulk ? "Delete \(group.suggested.count.formatted())" : "Worth a look")
+                        .font(.caption.weight(group.isBulk ? .semibold : .regular)).foregroundStyle(group.isBulk ? .primary : .secondary)
+                }
+                Text(SenderRow.samples(group.items)).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }
 

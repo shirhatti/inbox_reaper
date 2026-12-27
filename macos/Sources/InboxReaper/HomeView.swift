@@ -77,7 +77,7 @@ struct HomeView: View {
 
     private func trashed(_ n: Int) -> some View {
         HStack(spacing: 6) {
-            Label("\(n.formatted()) email\(n == 1 ? "" : "s") moved to Trash so far", systemImage: "trash").monospacedDigit()
+            Label("\(n.formatted()) email\(n == 1 ? "" : "s") moved to Trash so far. Next milestone: \(Quest.milestone(after: n).formatted())", systemImage: "medal").monospacedDigit()
             Button("Show") { app.show(.decided) }.buttonStyle(.link)
         }
     }
@@ -218,74 +218,115 @@ struct HomeView: View {
         }
     }
 
-    // MARK: tasks
+    // MARK: quests
 
-    struct Job: Identifiable {
-        var number: String
-        var unit: String
-        var title: String
-        var note: String
+    struct Job {
         var button: String
+        var note: String
         var moves = false
         var run: () -> Void
+    }
+
+    /// A goal, how far along it is, and the one thing to do next for it.
+    struct Goal: Identifiable {
+        var title: String
+        var icon: String
+        /// Nil until it can be worked out.
+        var quest: Quest?
+        var score: String
+        var next: Job?
         var id: String { title }
     }
 
-    /// In order of how much future mail they stop.
-    private func jobs(_ d: Dashboard) -> [Job] {
-        var out: [Job] = []
-        if d.waiting > 0 {
-            let daily = d.waitingPerDay >= 0.1
-            out.append(Job(
-                number: daily ? "−\(number(d.waitingPerDay))" : d.waiting.formatted(), unit: daily ? "a day" : "emails", title: Self.stop,
-                note: "Moves the \(d.waiting.formatted()) waiting to Trash, then new ones as they arrive while the app is open.",
-                button: "Move \(d.waiting.formatted()) and Keep Doing It", moves: true
-            ) { confirm(d.waiting) { service.deletesByItself = true } })
+    /// In order of what cuts your mail most: newer senders before old junk.
+    private func goals(_ d: Dashboard) -> [Goal] {
+        let quiet = rate.map(d.quiet)
+        let junk = d.junk(trashed: service.trashed)
+        return [
+            Goal(
+                title: "Quiet the inbox", icon: "bell.slash", quest: quiet,
+                score: quiet.map { "\(number($0.done)) emails a day stopped" + ($0.isComplete ? ". No other sender is worth deciding for now" : ", up to \(number($0.left)) more to stop") } ?? "Counting what arrives",
+                next: quietStep(d)),
+            Goal(
+                title: "Clear the old junk", icon: "trash", quest: junk,
+                score: "\(service.trashed.formatted()) cleared" + (junk.isComplete ? "" : ", \((d.clutter.count + d.waiting).formatted()) to go"),
+                next: junkStep(d)),
+            Goal(
+                title: "Sharpen search", icon: "magnifyingglass", quest: d.search,
+                score: "\(share(d.search)) of the emails search looks through are worth keeping", next: searchStep(d)),
+            Goal(
+                title: "Free up space", icon: "internaldrive", quest: d.space,
+                score: d.space.map { "\(share($0)) of \(bytes(Int($0.done + $0.left))) in your inbox is worth keeping" } ?? "Asking the mail server for sizes",
+                next: spaceStep()),
+        ]
+    }
+
+    /// Never says 100% with some left.
+    private func share(_ q: Quest) -> String {
+        (q.isComplete ? 1 : min(0.99, q.progress)).formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func quietStep(_ d: Dashboard) -> Job? {
+        // Already on their way by themselves: get on with the rest meanwhile
+        if d.waiting > 0, !(service.deletesByItself && d.loudestMatter) {
+            return Job(
+                button: "Move \(d.waiting.formatted()) and Keep Doing It",
+                note: "Moves the \(d.waiting.formatted()) waiting from senders you decided to Trash, then new ones as they arrive while the app is open.", moves: true
+            ) { confirm(d.waiting) { service.deletesByItself = true } }
         }
-        if d.loudestMatter {
-            out.append(Job(
-                number: number(d.loudestPerDay), unit: "a day",
-                title: d.loudest.count == 1 ? "Decide your loudest sender" : "Decide your \(d.loudest.count) loudest senders",
-                note: "One key each: delete or always keep. You're back here after the last one.", button: "Decide \(d.loudest.count.formatted())"
-            ) { app.show(.senders, .init(senders: d.loudest)) })
-        }
+        guard d.loudestMatter else { return nil }
+        return Job(
+            button: "Decide \(d.loudest.count.formatted())",
+            note: (d.loudest.count == 1 ? "Your loudest sender sends" : "Your \(d.loudest.count) loudest senders send")
+                + " \(number(d.loudestPerDay)) a day. One key each: delete or always keep."
+        ) { app.show(.senders, .init(senders: d.loudest)) }
+    }
+
+    private func junkStep(_ d: Dashboard) -> Job? {
         if !service.clearing.isEmpty {
-            out.append(Job(
-                number: service.clearing.count.formatted(), unit: "to go", title: "Clearing old clutter",
-                note: "Moving to Trash in parts of 500. Keep the app open. Stop leaves the rest in your inbox; each part can be undone on the Decided page.",
-                button: "Stop"
-            ) { service.stopClearing() })
-        } else if !d.clutter.isEmpty {
-            out.append(Job(
-                number: d.clutter.count.formatted(), unit: "emails", title: "Clear old clutter",
-                note: "Old delivery updates and calendar reminders, and safe suggestions from senders silent for a year. Leaves out receipts, statements and mail from people. It won't change what arrives.",
-                button: "Move to Trash", moves: true
-            ) { confirm(d.clutter.count) { app.attempt { try service.clearClutter() } } })
+            return Job(
+                button: "Stop",
+                note: "Moving to Trash in parts of 500. Keep the app open. Stop leaves the rest in your inbox; each part can be undone on the Decided page."
+            ) { service.stopClearing() }
         }
+        guard !d.clutter.isEmpty else { return nil }
+        return Job(
+            button: "Move \(d.clutter.count.formatted()) to Trash",
+            note: "Old delivery updates and calendar reminders, and safe suggestions from senders silent for a year. Leaves out receipts, statements and mail from people.",
+            moves: true
+        ) { confirm(d.clutter.count) { app.attempt { try service.clearClutter() } } }
+    }
+
+    private func searchStep(_ d: Dashboard) -> Job? {
+        guard d.oldBulk > 0 else { return nil }
+        return Job(
+            button: "Decide \(d.oldBulk.formatted())",
+            note: "\(d.oldBulk.formatted()) sender\(d.oldBulk == 1 ? "" : "s") that stopped over a year ago left \(d.oldEmails.formatted()) notifications and ads. One key each, biggest first."
+        ) { app.show(.senders, .init(old: true)) }
+    }
+
+    private func spaceStep() -> Job? {
         let biggest = service.board.biggest
-        if let s = service.storage, !biggest.isEmpty {
-            let archived = biggest.count(where: \.isArchived)
-            let covered = service.size(service.board.waiting) + service.size(d.clutter)
-            out.append(Job(
-                number: bytes(service.size(biggest)), unit: "to pick from", title: "Free up storage",
-                note: "Your \(biggest.count.formatted()) biggest emails\(archived > 0 ? ", \(archived.formatted()) of them archived" : ""). Your inbox holds \(bytes(s.inbox)). " + (s.archiveNote ?? "")
-                    + (covered > 0 ? "Deleting what's above frees another \(bytes(covered)). " : "") + "Space comes back once Trash is emptied.",
-                button: "Pick From Biggest"
-            ) { app.show(.senders, .init(pile: SendersView.biggest)) })
-        }
-        return out
+        guard let s = service.storage, !biggest.isEmpty else { return nil }
+        let archived = biggest.count(where: \.isArchived)
+        return Job(
+            button: "Pick From Biggest",
+            note: "Your \(biggest.count.formatted()) biggest emails\(archived > 0 ? ", \(archived.formatted()) of them archived," : "") take \(bytes(service.size(biggest))). "
+                + (s.archiveNote.map { $0 + " " } ?? "") + "Space comes back once Trash is emptied."
+        ) { app.show(.senders, .init(pile: SendersView.biggest)) }
     }
 
     @ViewBuilder private func tasks(_ d: Dashboard) -> some View {
-        let jobs = jobs(d)
-        let current = min(chosen, max(0, jobs.count - 1))
+        let goals = goals(d)
+        let current = min(chosen, goals.count - 1)
+        let complete = goals.count { $0.quest?.isComplete == true }
         VStack(alignment: .leading, spacing: 10) {
-            if service.unscanned == 0, d.waiting == 0, !d.loudestMatter, d.clutter.isEmpty {
-                Label("You're done. Nothing else here would noticeably cut your mail.", systemImage: "checkmark.circle.fill")
-                    .font(.headline).foregroundStyle(.green)
+            HStack(alignment: .firstTextBaseline) {
+                Text("Quests").font(.title3.weight(.semibold))
+                Text(complete == goals.count ? "All complete" : "\(complete) of \(goals.count) complete").foregroundStyle(.secondary)
             }
-            ForEach(Array(jobs.enumerated()), id: \.element.id) { i, job in
-                TaskCard(job: job, chosen: i == current, busy: service.moving != nil).onTapGesture { chosen = i }
+            ForEach(Array(goals.enumerated()), id: \.element.id) { i, goal in
+                QuestCard(goal: goal, chosen: i == current, busy: service.moving != nil).onTapGesture { chosen = i }
             }
             if failed > 0 {
                 HStack(spacing: 6) {
@@ -300,7 +341,7 @@ struct HomeView: View {
         .focused($focused)
         .onAppear { focused = true }
         .onKeyPress(.downArrow) {
-            chosen = min(current + 1, max(0, jobs.count - 1))
+            chosen = min(current + 1, goals.count - 1)
             return .handled
         }
         .onKeyPress(.upArrow) {
@@ -308,8 +349,8 @@ struct HomeView: View {
             return .handled
         }
         .onKeyPress(.return) {
-            guard jobs.indices.contains(current), !(jobs[current].moves && service.moving != nil) else { return .ignored }
-            jobs[current].run()
+            guard let job = goals[current].next, !(job.moves && service.moving != nil) else { return .ignored }
+            job.run()
             return .handled
         }
     }
@@ -328,35 +369,49 @@ struct HomeView: View {
     }
 }
 
-struct TaskCard: View {
-    let job: HomeView.Job
+struct QuestCard: View {
+    let goal: HomeView.Goal
     let chosen: Bool
     let busy: Bool
 
+    private var isComplete: Bool { goal.quest?.isComplete == true }
+
     var body: some View {
-        HStack(spacing: 16) {
-            VStack(spacing: 0) {
-                Text(job.number).font(.title2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                Text(job.unit).font(.caption).foregroundStyle(.secondary)
-            }
-            .frame(width: 92)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(job.title).font(.headline)
-                Text(job.note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            Group {
-                if chosen {
-                    Button(job.button, action: job.run).buttonStyle(.borderedProminent)
-                } else {
-                    Button(job.button, action: job.run)
+        HStack(spacing: 14) {
+            Image(systemName: isComplete ? "checkmark.seal.fill" : goal.icon)
+                .font(.title2).foregroundStyle(isComplete ? Color.green : .accentColor)
+                .symbolEffect(.bounce, value: goal.quest?.level)
+                .frame(width: 40)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(goal.title).font(.headline)
+                    Spacer()
+                    if let q = goal.quest {
+                        Text(isComplete ? "Complete" : "Level \(q.level) of \(Quest.levels)").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    }
+                }
+                if let q = goal.quest {
+                    ProgressView(value: q.progress).tint(isComplete ? .green : .accentColor).accessibilityLabel(goal.title)
+                }
+                Text(goal.score).font(.callout).monospacedDigit()
+                if let job = goal.next {
+                    Text(job.note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .controlSize(.large)
-            .disabled(job.moves && busy)
+            if let job = goal.next {
+                Group {
+                    if chosen {
+                        Button(job.button, action: job.run).buttonStyle(.borderedProminent)
+                    } else {
+                        Button(job.button, action: job.run)
+                    }
+                }
+                .controlSize(.large)
+                .disabled(job.moves && busy)
+            }
         }
         .padding(.vertical, 12)
-        .padding(.trailing, 14)
+        .padding(.horizontal, 14)
         .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
         .overlay { if chosen { RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: 1.5) } }
     }

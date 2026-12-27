@@ -27,8 +27,9 @@ Undo moves emails from Trash back to the INBOX, where they get new numbers; the 
 confirms each delete until an undo has worked once on the account.
 
 Home charts how many emails arrive a day and how many reach the inbox (7-day averages),
-over a short list of tasks: stop mail you already decided on, decide the ten loudest
-senders, clear old clutter, and free up storage. The graph uses
+over four quests: quiet the inbox, clear the old junk, sharpen search and free up space.
+Each shows its next step and a level worked out from the mail itself, so keeping a sender
+counts as much as deleting it. The graph uses
 the server's arrival dates (`INTERNALDATE`), so it needs no scan. Sizes also come from
 standard IMAP (`RFC822.SIZE`, and `QUOTA` where the server has it). Space is only freed once Trash is
 emptied. The biggest emails include archived ones, found by the server's special-use
@@ -54,7 +55,11 @@ address's domain still takes mail, and doesn't send if not.
 
 Senders are listed by how much future mail deciding them is likely to stop, from how
 often they've written lately. Those silent for over a year are set aside in one
-group, and the app doesn't unsubscribe from them.
+group, and the app doesn't unsubscribe from them. The Old Senders tab lists those that left
+20 emails or more, biggest first, to free space and tidy search. It judges each sender as a
+whole: if all it sent was notifications or ads, nearly everything is suggested, less
+anything that may be a receipt, a record or a message from a person. What you pick is
+remembered, so a move that fails or is cut short carries on later.
 
 With Always Do This on (or the switch in Settings), new mail from senders you chose to delete goes to Trash by
 itself; the app looks for new mail every half hour while it's open. What Undo brings

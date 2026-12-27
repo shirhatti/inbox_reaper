@@ -18,6 +18,30 @@ public struct Storage: Sendable {
     public var inbox: Int { sizes.values.reduce(0, +) }
 }
 
+/// How far along one goal is, from what has happened to your mail rather than
+/// from clicks: keeping something settles it as much as deleting it.
+public struct Quest: Sendable, Equatable {
+    public var done: Double
+    public var left: Double
+    /// Less than this left isn't worth your time.
+    var enough = 0.0
+
+    public static let levels = 4
+    public var isComplete: Bool { left <= enough }
+    public var progress: Double { isComplete ? 1 : max(0, min(1, done / (done + left))) }
+    /// The last level only comes with the quest complete.
+    public var level: Int { isComplete ? Self.levels : min(Self.levels - 1, Int(progress * Double(Self.levels))) }
+
+    /// The next round number of emails cleared to aim for.
+    public static func milestone(after n: Int) -> Int {
+        var step = 100
+        while true {
+            for m in [step, step * 5 / 2, step * 5] where m > n { return m }
+            step *= 10
+        }
+    }
+}
+
 /// The few things worth doing next, for the landing page.
 public struct Dashboard: Sendable {
     /// Emails your decisions cover, and how many of them arrived a day lately.
@@ -28,6 +52,26 @@ public struct Dashboard: Sendable {
     public var loudestPerDay = 0.0
     /// Old notices, and suggestions from senders that stopped which look safe.
     public var clutter: [ReviewItem] = []
+    /// Old senders to delete nearly everything from, and how many emails that is.
+    public var oldBulk = 0
+    public var oldEmails = 0
+
+    /// Suggested emails a day lately from senders you haven't decided.
+    public var undecidedPerDay = 0.0
+    /// Emails in the INBOX worth keeping, against the junk found among them.
+    public var search = Quest(done: 0, left: 0)
+    /// The same in bytes, once sizes are known.
+    public var space: Quest?
+
+    /// Mail stopped a day against what your decisions could still stop.
+    public func quiet(_ rate: IncomingRate) -> Quest {
+        let month = rate.days.suffix(30)
+        let stopped = Double(month.reduce(0) { $0 + $1.arrived - $1.stayed }) / Double(max(1, month.count))
+        return Quest(done: stopped, left: waitingPerDay + undecidedPerDay, enough: Self.worthDeciding)
+    }
+
+    /// Emails cleared against the old junk still there.
+    public func junk(trashed: Int) -> Quest { Quest(done: Double(trashed), left: Double(clutter.count + waiting)) }
 
     /// Fewer than this from all of them together isn't worth your time.
     public static let worthDeciding = 0.5
@@ -42,6 +86,16 @@ extension ReviewService {
     }
 
     public var dashboard: Dashboard {
+        // The page asks at every redraw, and tens of thousands take a while to count
+        let (_, sizes) = (board, storage?.sizes)
+        let key = "\(boardVersion) \(storage?.asked.timeIntervalSince1970 ?? 0)"
+        if let summary, summary.key == key { return summary.value }
+        let d = summarize(sizes)
+        summary = (key, d)
+        return d
+    }
+
+    private func summarize(_ sizes: [String: Int]?) -> Dashboard {
         var d = Dashboard()
         let month = Date() - 30 * 86400
         let waiting = board.waiting.filter { book.returned?.contains($0.id) != true }
@@ -51,6 +105,24 @@ extension ReviewService {
         d.loudest = loudest.map(\.address)
         d.loudestPerDay = loudest.reduce(0) { $0 + $1.perMonth } / 30
         d.clutter = clutter
+        let bulk = board.old.filter(\.isBulk)
+        d.oldBulk = bulk.count
+        d.oldEmails = bulk.reduce(0) { $0 + $1.suggested.count }
+        d.undecidedPerDay = Double(board.senders.lazy.filter { !$0.stopped && $0.suggested.count > 1 }
+            .reduce(0) { n, g in n + g.items.count { g.suggested.contains($0.id) && $0.row.date > month } }) / 30
+        var junk = Set(d.clutter.map(\.id)).union(waiting.map(\.id))
+        for g in bulk { junk.formUnion(g.suggested) }
+        let here = items.keys.filter { !inFlight.contains($0) }
+        let left = here.count { junk.contains($0) }
+        d.search = Quest(done: Double(here.count - left), left: Double(left))
+        if let sizes {
+            let (all, bad) = here.reduce(into: (0, 0)) {
+                let n = sizes[$1] ?? 0
+                $0.0 += n
+                if junk.contains($1) { $0.1 += n }
+            }
+            d.space = Quest(done: Double(all - bad), left: Double(bad))
+        }
         return d
     }
 
@@ -63,7 +135,7 @@ extension ReviewService {
     }
 
     /// Checking tens of thousands takes seconds, and Home asks at every change.
-    private func deservesALook(_ item: ReviewItem) -> Bool {
+    func deservesALook(_ item: ReviewItem) -> Bool {
         if let known = looks[item.id] { return known }
         let look = item.deservesALook
         looks[item.id] = look

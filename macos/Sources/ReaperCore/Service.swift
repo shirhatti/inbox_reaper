@@ -87,6 +87,9 @@ public final class ReviewService {
     @ObservationIgnored var clearingPause: Task<Void, Never>?
     /// Which emails deserve a look, by UID.
     @ObservationIgnored var looks: [String: Bool] = [:]
+    /// The landing page's numbers, and what they were worked out from.
+    @ObservationIgnored var summary: (key: String, value: Dashboard)?
+    @ObservationIgnored var boardVersion = 0
     /// A move the server refused for now is tried again after these.
     @ObservationIgnored var moveDelays: [Duration] = [.seconds(30), .seconds(60), .seconds(120), .seconds(300)]
     /// Waits after a lost connection, the last one repeating.
