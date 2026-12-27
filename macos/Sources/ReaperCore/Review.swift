@@ -104,12 +104,16 @@ public struct ReviewItem: Identifiable, Sendable {
     private static let person = Rx(#"[a-z]+[._][a-z]+"#)
     private static let from = Rx(#"^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$"#)
 
+    static func address(_ sender: String) -> String {
+        let a = (from.groups(sender)?[2] ?? sender).stripped.lowercased()
+        return a.isEmpty ? "(no sender)" : a
+    }
+
     init(_ row: ReportRow, page: Int, now: Date) {
         self.row = row
         self.page = page
         let m = Self.from.groups(row.sender)
-        let addr = (m?[2] ?? row.sender).stripped.lowercased()
-        address = addr.isEmpty ? "(no sender)" : addr
+        address = Self.address(row.sender)
         let display = (m?[1] ?? "").stripped
         name = display.isEmpty ? address : display
         category = Self.categories.first { $0.1.matches(row.subject) }?.0 ?? "other"

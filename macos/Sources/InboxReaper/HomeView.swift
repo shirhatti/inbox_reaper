@@ -65,7 +65,8 @@ struct HomeView: View {
         .task(id: service.unsubscribeVersion) {
             failed = service.unsubscribeSenders().count { if case .failed = $0.state { true } else { false } }
         }
-        .task { await service.loadStorage() }
+        // On its own: leaving this page must not stop it
+        .onAppear { Task { await service.loadStorage() } }
     }
 
     private func confirm(_ count: Int, _ run: @escaping () -> Void) {
@@ -246,10 +247,11 @@ struct HomeView: View {
         }
         let biggest = service.board.biggest
         if let s = service.storage, !biggest.isEmpty {
+            let archived = biggest.count(where: \.isArchived)
             let covered = service.size(service.board.waiting) + service.size(d.clutter)
             out.append(Job(
                 number: bytes(service.size(biggest)), unit: "to pick from", title: "Free up storage",
-                note: "Your \(biggest.count.formatted()) biggest emails, out of \(bytes(s.inbox)) in your inbox. "
+                note: "Your \(biggest.count.formatted()) biggest emails\(archived > 0 ? ", \(archived.formatted()) of them archived" : ""). Your inbox holds \(bytes(s.inbox)). " + (s.archiveNote ?? "")
                     + (covered > 0 ? "Deleting what's above frees another \(bytes(covered)). " : "") + "Space comes back once Trash is emptied.",
                 button: "Pick From Biggest"
             ) { app.show(.senders, .init(pile: SendersView.biggest)) })

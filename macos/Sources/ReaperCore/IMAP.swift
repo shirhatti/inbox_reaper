@@ -225,7 +225,7 @@ public actor Mailbox {
     }
 
     /// Runs `body` after every earlier operation, reconnecting once if needed.
-    private func exclusive<T: Sendable>(
+    func exclusive<T: Sendable>(
         _ open: String, _ body: @escaping @Sendable (IMAPConnection) async throws -> T
     ) async throws -> T {
         let before = tail
@@ -266,8 +266,8 @@ public actor Mailbox {
         return c
     }
 
-    private static let validity = Rx(#"UIDVALIDITY (\d+)"#)
-    private static let uid = Rx(#"\bUID (\d+)"#)
+    static let validity = Rx(#"UIDVALIDITY (\d+)"#)
+    static let uid = Rx(#"\bUID (\d+)"#)
 
     /// The INBOX's UIDVALIDITY and every UID in it, ascending. Read-only.
     public func inbox() async throws -> (validity: String?, uids: [Int]) {
@@ -305,7 +305,7 @@ public actor Mailbox {
         }
     }
 
-    private static let size = Rx(#"\bRFC822\.SIZE (\d+)"#, ignoreCase: true)
+    static let size = Rx(#"\bRFC822\.SIZE (\d+)"#, ignoreCase: true)
     private static let quota = Rx(#"^\* QUOTA .*\bSTORAGE (\d+) (\d+)"#, ignoreCase: true)
 
     /// Bytes of every INBOX email by UID. Standard IMAP; reads no message.
@@ -332,12 +332,12 @@ public actor Mailbox {
         }
     }
 
-    private static let listed = Rx(#"^\* LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.+)$"#, ignoreCase: true)
+    static let listed = Rx(#"^\* LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.+)$"#, ignoreCase: true)
 
     private static let copied = Rx(#"COPYUID (\d+) ([\d:,]+) ([\d:,]+)"#)
 
     /// Where copied messages went: the folder's UIDVALIDITY and old to new UIDs.
-    private static func copies(_ responses: [IMAPConnection.Response]) -> Copies {
+    static func copies(_ responses: [IMAPConnection.Response]) -> Copies {
         func expand(_ set: String) -> [Int] {
             set.split(separator: ",").flatMap { part -> [Int] in
                 let ends = part.split(separator: ":").compactMap { Int($0) }
@@ -356,22 +356,20 @@ public actor Mailbox {
         return out
     }
 
-    private static func trash(_ c: IMAPConnection) async throws -> String {
+    static func trash(_ c: IMAPConnection) async throws -> String {
         var trash: String?
         var named: String?  // for servers that don't say which folder is Trash
-        for r in try await c.command("LIST \"\" \"*\"") {
-            guard let g = listed.groups(r.text) else { continue }
-            let name = r.literals.first.map { "\"\(String(decoding: $0, as: UTF8.self))\"" } ?? g[2]
-            if g[1].lowercased().contains("\\trash") { trash = name }
-            if ["trash", "\"trash\""].contains(name.lowercased()) { named = name }
+        for f in try await folders(c) {
+            if f.flags.contains("\\trash") { trash = f.name }
+            if ["trash", "\"trash\""].contains(f.name.lowercased()) { named = f.name }
         }
         guard let trash = trash ?? named else { throw IMAPError(message: "No Trash folder found; nothing was moved", reconnect: false) }
         return trash
     }
 
-    /// Puts messages from the Trash folder back in the INBOX and returns their
+    /// Puts messages from the Trash folder back in the INBOX, or `folder`, and returns their
     /// new UIDs there. Never expunges: that would destroy the message in Gmail.
-    func restore(_ uids: [String], validity: String) async throws -> [String: String] {
+    func restore(_ uids: [String], validity: String, to folder: String = "INBOX") async throws -> [String: String] {
         if uids.isEmpty { return [:] }
         guard uids.allSatisfy({ Int($0) != nil }) else { throw ReaperError("not a message number") }
         let set = uids.joined(separator: ",")
@@ -381,7 +379,7 @@ public actor Mailbox {
                 throw IMAPError(message: "The mail server renumbered the Trash folder. Restore these emails from Trash in your mail app.", reconnect: false)
             }
             let verb = c.capabilities.contains("MOVE") ? "MOVE" : "COPY"
-            return Self.copies(try await c.command("UID \(verb) \(set) INBOX")).uids
+            return Self.copies(try await c.command("UID \(verb) \(set) \(folder)")).uids
         }
     }
 

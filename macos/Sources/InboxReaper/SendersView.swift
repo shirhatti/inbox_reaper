@@ -334,7 +334,7 @@ struct SendersView: View {
             let picked = tickedBiggest
             let size = service.size(items.filter { picked.contains($0.id) })
             VStack(spacing: 0) {
-                header("Biggest emails", "Tick what you don't need. Emails with PDF or Word attachments are never deleted, so they aren't listed.") {
+                header("Biggest emails", "Tick what you don't need, in your inbox or archived. Sent mail, and emails with PDF or Word attachments, aren't listed.") {
                     Button("Delete \(picked.count.formatted()) Ticked\(size > 0 ? " (\(size.formatted(.byteCount(style: .file))))" : "")", role: .destructive) {
                         deleteBiggest()
                     }
@@ -501,7 +501,7 @@ struct EmailList: View {
                 .toggleStyle(.checkbox).labelsHidden()
             VStack(alignment: .leading, spacing: 2) {
                 Text(i.row.subject.isEmpty ? "(no subject)" : i.row.subject).lineLimit(2)
-                if showSender { Text(i.name).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
+                if showSender { Text(i.isArchived ? "\(i.name) · Archived" : i.name).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
                 if i.row.isDelete, i.tier != .low {
                     Label(i.cautions, systemImage: "exclamationmark.circle")
                         .font(.caption).foregroundStyle(.orange)

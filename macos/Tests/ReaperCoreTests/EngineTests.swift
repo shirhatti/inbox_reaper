@@ -219,6 +219,54 @@ private let mail: [Int: String] = [
         #expect(IncomingRate.build([], began: nil).days.isEmpty)
     }
 
+    @Test func offersBigArchivedEmailsButNeverSentOnes() async throws {
+        func big(_ id: String?, _ from: String = "Trips <trips@trips.example>", kb: Int = 1200) -> String {
+            "From: \(from)\r\nSubject: Photos \(id ?? "none")\r\nDate: Mon, 6 Jan 2020 10:00:00 +0000\r\n"
+                + (id.map { "Message-ID: <\($0)@x>\r\n" } ?? "") + "\r\n" + String(repeating: String(repeating: "a", count: 78) + "\r\n", count: kb * 1000 / 80)
+        }
+        var inbox = mail
+        inbox[30] = big("inbox")
+        let server = try await FakeIMAP(inbox)
+        let sent = big("sent", "Someone <alias@other.example>")
+        server.sent = [1: sent]
+        server.archive = [
+            1: big("one"), 2: big("two", kb: 1500), 3: sent, 4: big("me", "Me <ME@example.com>"), 5: big(nil), 6: big("inbox"),
+            7: big("doc"), 8: big("small", kb: 200), 9: big("kept", "Kept <a@kept.example>"), 10: big("inline"),
+        ]
+        server.structures[7] = #"("application" "pdf" ("name" "Lease.PDF"))"#
+        // Not named in the structure: only the last look before the delete sees it
+        server.archive[10] = "From: a@b.example\r\nSubject: Hidden\r\nMessage-ID: <h@x>\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\n\r\n" + String(repeating: "a", count: 1_100_000)
+        let s = try service(server)
+        s.config.whitelist = ["kept.example"]
+        try await scan(s, 10)
+        let inboxCount = server.inbox.count
+        await s.loadStorage()
+        #expect(Set(s.board.biggest.map(\.id)) == ["archive-2", "archive-1", "30", "archive-10"] && s.board.biggest[0].id == "archive-2")
+        #expect(try await s.read(s.board.biggest.first { $0.id == "archive-1" }!).subject == "Photos one")
+        #expect(server.seen("SELECT").isEmpty)  // listing and reading change nothing
+
+        try s.deleteBiggest(["archive-1", "archive-10", "30"])
+        await s.wait()
+        let a = s.actions[0]
+        #expect(a.error == nil && a.held == ["archive-10"] && a.moved.count == 2)
+        #expect(server.archive[1] == nil && server.archive[10] != nil && server.inbox.count == inboxCount - 1 && server.trash.count == 2)
+        #expect(s.board.biggest.map(\.id) == ["archive-2"])
+
+        try s.undo(a.id)
+        await s.wait()
+        #expect(s.actions[0].undone && s.actions[0].error == nil && server.trash.isEmpty)
+        #expect(server.inbox.count == inboxCount && server.archive.values.contains { $0.contains("Photos one") })
+        #expect(!server.inbox.values.contains { $0.contains("Photos one") })
+        #expect(s.board.biggest.count(where: \.isArchived) == 3)
+
+        // Without MOVE nothing archived is touched
+        server.move = false
+        await s.hands?.close()
+        try s.deleteBiggest(["archive-2"])
+        await s.wait()
+        #expect(s.actions[1].error != nil && server.archive[2] != nil && server.trash.isEmpty)
+    }
+
     @Test func waitsBeforeTouchingTheServer() async throws {
         let server = try await FakeIMAP(mail)
         let s = try service(server)

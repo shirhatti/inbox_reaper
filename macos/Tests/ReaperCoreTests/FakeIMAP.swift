@@ -9,6 +9,10 @@ final class FakeIMAP: @unchecked Sendable {
     var inbox: [Int: String] = [:]
     var trash: [Int: String] = [:]  // by UID there
     var move = true
+    var archive: [Int: String] = [:]  // everything, as in Gmail's All Mail; none hides the folder
+    var sent: [Int: String] = [:]
+    var structures: [Int: String] = [:]  // BODYSTRUCTURE by UID in the archive
+    private var current: [Int: String] { folder == "All" ? archive : folder == "Sent" ? sent : folder == "Trash" ? trash : inbox }
     private var folder = "INBOX"
     var validity = 7
     var commands: [String] = []
@@ -82,18 +86,25 @@ final class FakeIMAP: @unchecked Sendable {
         }
         if rest.hasPrefix("CAPABILITY") { return "* CAPABILITY IMAP4rev1 QUOTA\(uidplus ? " UIDPLUS" : "")\(move ? " MOVE" : "")\r\n" + ok }
         if rest.hasPrefix("EXAMINE") || rest.hasPrefix("SELECT") {
-            folder = rest.contains("Trash") ? "Trash" : "INBOX"
-            return "* OK [UIDVALIDITY \(folder == "Trash" ? 70 : validity)] ok\r\n" + ok
+            folder = rest.contains("Trash") ? "Trash" : rest.contains("All Mail") ? "All" : rest.contains("Sent") ? "Sent" : "INBOX"
+            return "* OK [UIDVALIDITY \(folder == "Trash" ? 70 : folder == "All" ? 9 : validity)] ok\r\n" + ok
         }
         if rest.hasPrefix("UID SEARCH") {
             return "* SEARCH \(inbox.keys.sorted().map(String.init).joined(separator: " "))\r\n" + ok
         }
         if rest.hasPrefix("LIST") {
-            return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren\(marksTrash ? " \\Trash" : "")) \"/\" \"\(marksTrash ? "[Gmail]/" : "")Trash\"\r\n" + ok
+            return "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren\(marksTrash ? " \\Trash" : "")) \"/\" \"\(marksTrash ? "[Gmail]/" : "")Trash\"\r\n"
+                + (archive.isEmpty ? "" : "* LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/All Mail\"\r\n* LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n") + ok
         }
         if rest.hasPrefix("GETQUOTAROOT") { return "* QUOTAROOT \"INBOX\" \"\"\r\n* QUOTA \"\" (STORAGE 14000000 15728640)\r\n" + ok }
         if rest.hasSuffix("(UID RFC822.SIZE)") {
-            return inbox.keys.sorted().map { "* 1 FETCH (UID \($0) RFC822.SIZE \(inbox[$0]!.utf8.count))\r\n" }.joined() + ok
+            return current.keys.sorted().map { "* 1 FETCH (UID \($0) RFC822.SIZE \(current[$0]!.utf8.count))\r\n" }.joined() + ok
+        }
+        if rest.hasSuffix("(UID BODYSTRUCTURE)") {
+            return uids(w[3]).filter { current[$0] != nil }.map { "* 1 FETCH (UID \($0) BODYSTRUCTURE (\(structures[$0] ?? "\"text\" \"plain\"")))\r\n" }.joined() + ok
+        }
+        if rest.hasSuffix("(UID FLAGS)") {
+            return uids(w[3]).filter { current[$0] != nil }.map { "* 1 FETCH (UID \($0) FLAGS ())\r\n" }.joined() + ok
         }
         if rest.hasPrefix("UID FETCH") {
             if dropFetches > 0 {
@@ -101,7 +112,7 @@ final class FakeIMAP: @unchecked Sendable {
                 return nil
             }
             return uids(w[3]).compactMap { u in
-                inbox[u].map { "* 1 FETCH (BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
+                current[u].map { "* 1 FETCH (BODY[] {\($0.utf8.count)}\r\n\($0) UID \(u))\r\n" }
             }.joined() + ok
         }
         if rest.hasPrefix("UID COPY") {
@@ -109,8 +120,8 @@ final class FakeIMAP: @unchecked Sendable {
             return copy(uids(w[3]), tag)
         }
         if rest.hasPrefix("UID MOVE") {
-            let reply = copy(uids(w[3]), tag)
-            for u in uids(w[3]) { trash[u] = nil }
+            let reply = copy(uids(w[3]), tag, to: rest)
+            for u in uids(w[3]) { if folder == "Trash" { trash[u] = nil } else { archive[u] = nil } }
             return reply
         }
         if rest.hasPrefix("UID STORE") {
@@ -126,12 +137,16 @@ final class FakeIMAP: @unchecked Sendable {
     }
 
     /// Copies between the INBOX and Trash; Trash numbers start at 501.
-    private func copy(_ uids: [Int], _ tag: String) -> String {
+    private func copy(_ uids: [Int], _ tag: String, to: String = "") -> String {
         var pairs: [(Int, Int)] = []
         for u in uids {
-            if folder == "INBOX", let m = inbox[u] {
+            if folder == "INBOX" || folder == "All", let m = current[u] {
                 let new = (trash.keys.max() ?? 500) + 1
                 trash[new] = m
+                pairs.append((u, new))
+            } else if folder == "Trash", to.contains("All Mail"), let m = trash[u] {
+                let new = (archive.keys.max() ?? 0) + 100
+                archive[new] = m
                 pairs.append((u, new))
             } else if folder == "Trash", let m = trash[u] {
                 let new = (inbox.keys.max() ?? 0) + 100
@@ -140,7 +155,7 @@ final class FakeIMAP: @unchecked Sendable {
             }
         }
         func set(_ x: [Int]) -> String { x.map(String.init).joined(separator: ",") }
-        let code = pairs.isEmpty ? "" : "[COPYUID \(folder == "INBOX" ? 70 : validity) \(set(pairs.map(\.0))) \(set(pairs.map(\.1)))] "
+        let code = pairs.isEmpty ? "" : "[COPYUID \(folder != "Trash" ? 70 : to.contains("All Mail") ? 9 : validity) \(set(pairs.map(\.0))) \(set(pairs.map(\.1)))] "
         return "\(tag) OK \(code)done\r\n"
     }
 }

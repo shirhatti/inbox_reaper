@@ -1,3 +1,4 @@
+import AppKit
 import ReaperCore
 import ReaperMLX
 import SwiftUI
@@ -11,6 +12,8 @@ struct UnsubscribeView: View {
     @State private var selection: String?
     @FocusState private var focused: Bool
     @Environment(\.openURL) private var openURL
+    /// Senders whose page you opened, latest last: each waits for you to say it's done.
+    @State private var visited: [String] = []
     /// Titles of the closed sections, one a line.
     @AppStorage("unsubscribeCollapsed") private var collapsed = ""
 
@@ -79,8 +82,14 @@ struct UnsubscribeView: View {
             .onKeyPress(.rightArrow) { onHeading { !isOpen($0) } }
             .onKeyPress(.leftArrow) { onHeading(isOpen) }
             .onKeyPress("u") { onSelected(act) }
-            .onKeyPress("m") { onSelected { if ![.done, .emailed, .sending].contains($0.state) { service.markUnsubscribed($0) } } }
-            KeyHints("↑↓ Choose", "←→ Close or open a section", "U Unsubscribe or open", "M Mark as unsubscribed")
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                // Back from the browser: Return is all it takes
+                guard let last = visited.last else { return }
+                selection = last
+                focused = true
+            }
+            .onKeyPress("m") { onSelected { if ![.done, .emailed, .sending].contains($0.state) { done($0) } } }
+            KeyHints("↑↓ Choose", "←→ Close or open a section", "U Unsubscribe or open", "M I unsubscribed myself")
             .overlay {
                 if senders.isEmpty {
                     ContentUnavailableView("No senders yet", systemImage: "envelope", description: Text("Senders of emails you delete appear here."))
@@ -128,13 +137,24 @@ struct UnsubscribeView: View {
         return .handled
     }
 
-    /// What the row's first button does.
+    private func visit(_ s: UnsubscribeSender, _ url: URL) {
+        visited.removeAll { $0 == s.address }
+        visited.append(s.address)
+        openURL(url)
+    }
+
+    private func done(_ s: UnsubscribeSender) {
+        visited.removeAll { $0 == s.address }
+        service.markUnsubscribed(s)
+    }
+
+    /// What Return does: the row's first button, or Done once you've been to its page.
     private func act(_ s: UnsubscribeSender) {
         switch s.state {
         case .sending, .done, .emailed: break
         case .ready, .held: service.unsubscribe([s])
         case .failed where s.canSend: service.unsubscribe([s])
-        case .failed, .manual: if let url = s.page { openURL(url) } else if s.email != nil { email(s) }
+        case .failed, .manual: if visited.contains(s.address) { done(s) } else if let url = s.page { visit(s, url) } else if s.email != nil { email(s) }
         }
     }
 
@@ -155,12 +175,29 @@ struct UnsubscribeView: View {
                 page(s)
             case .manual: page(s)
             }
+            if visited.contains(s.address) {
+                Button("Not Done") { visited.removeAll { $0 == s.address } }
+                Button("Done", systemImage: "checkmark") { done(s) }.buttonStyle(.borderedProminent)
+                    .help("You unsubscribed on their page (Return)")
+            } else if s.page != nil, isLeft(s) {
+                Button("Mark as Unsubscribed", systemImage: "checkmark.circle") { done(s) }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("I unsubscribed myself (M)")
+            }
         }
         .padding(.vertical, 2)
+        .listRowBackground(visited.contains(s.address) ? Color.accentColor.opacity(0.15) : nil)
         .contextMenu {
             if ![.done, .emailed, .sending].contains(s.state) {
-                Button("Mark as Unsubscribed") { service.markUnsubscribed(s) }
+                Button("Mark as Unsubscribed") { done(s) }
             }
+        }
+    }
+
+    /// Only you can finish this one.
+    private func isLeft(_ s: UnsubscribeSender) -> Bool {
+        switch s.state {
+        case .failed, .manual: true
+        default: false
         }
     }
 
@@ -185,7 +222,7 @@ struct UnsubscribeView: View {
 
     @ViewBuilder private func page(_ s: UnsubscribeSender) -> some View {
         if let url = s.page {
-            Link("Open Page", destination: url).help(url.absoluteString)
+            Button("Open Page") { visit(s, url) }.buttonStyle(.link).help(url.absoluteString)
         } else if let mail = s.email {
             Button("Send Email") { email(s) }
             .help("Sends an unsubscribe email to \(mail.shortTo)")

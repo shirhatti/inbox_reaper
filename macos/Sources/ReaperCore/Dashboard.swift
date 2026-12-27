@@ -4,6 +4,10 @@ import Foundation
 public struct Storage: Sendable {
     /// Bytes of each INBOX email by UID.
     var sizes: [String: Int]
+    /// Big archived emails, once listed.
+    var archive: Archive?
+    /// Why archived emails aren't listed yet, or at all.
+    public var archiveNote: String?
     /// The whole account's, if the server says.
     public var used: Int?
     public var limit: Int?
@@ -57,8 +61,8 @@ extension ReviewService {
 
     // MARK: storage
 
-    public func size(_ items: [ReviewItem]) -> Int { items.reduce(0) { $0 + (storage?.sizes[$1.id] ?? 0) } }
-    public func size(_ item: ReviewItem) -> Int? { storage?.sizes[item.id] }
+    public func size(_ items: [ReviewItem]) -> Int { items.reduce(0) { $0 + (size($1) ?? 0) } }
+    public func size(_ item: ReviewItem) -> Int? { item.isArchived ? storage?.archive?.sizes[item.id] : storage?.sizes[item.id] }
 
     /// Asks the server for sizes once. Reads no email.
     public func loadStorage() async {
@@ -71,5 +75,6 @@ extension ReviewService {
         let quota = try? await box.quota()
         storage = Storage(sizes: sizes, used: quota?.used, limit: quota?.limit)
         refresh()
+        await loadArchive(box)
     }
 }

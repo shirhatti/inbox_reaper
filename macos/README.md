@@ -30,7 +30,9 @@ Home charts how many emails arrive a day and how many reach the inbox (7-day ave
 over a short list of tasks: stop mail you already decided on, decide the ten loudest
 senders, clear old clutter, and free up storage. Sizes come from standard IMAP
 (`RFC822.SIZE`, and `QUOTA` where the server has it). Space is only freed once Trash is
-emptied.
+emptied. The biggest emails include archived ones, found by the server's special-use
+folders (RFC 6154). Sent mail is left out: anything also in Sent, from the account
+itself, or without a Message-ID is skipped. Undo returns an email to its own folder.
 
 Everything works from the keyboard; each page lists its keys at the bottom. D accepts a
 sender's suggestions without asking. Deletes start 30 seconds after your last decision,
@@ -58,7 +60,8 @@ Deleting a sender's emails also unsubscribes you, once they've moved, when the n
 deleted email has a one-click link (RFC 8058): a fixed POST to that https link, with no
 cookies or redirects. Senders that also send mail worth keeping, and possible debt, safety
 or government notices, are left to you. Results are kept in `unsubscribed.jsonl` and shown
-under Unsubscribe. Settings turns it off. Undoing a delete later doesn't resubscribe you.
+under Unsubscribe. Settings turns it off. After you open
+a sender's own page, its row stays highlighted until you mark it done. Undoing a delete later doesn't resubscribe you.
 
 With the on-device model, or none, the app scans by itself in batches of 500 until the
 INBOX is done, and carries on when it's next opened. Pausing lasts until you resume. With

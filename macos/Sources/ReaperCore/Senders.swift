@@ -11,6 +11,7 @@ public struct SenderAction: Codable, Sendable, Identifiable {
         var uid: String
         var page: Int
         var trash: String?  // its UID in the Trash folder
+        var folder: String?  // where it was, unless the INBOX
     }
 
     public var id: Int
@@ -145,11 +146,12 @@ extension ReviewService {
         next.oneOffs = next.senders.filter { !$0.stopped && $0.suggested.count == 1 }
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
         next.notices.sort(by: newest)
-        if let sizes = storage?.sizes {
+        if let storage {
+            let sizes = storage.sizes.merging(storage.archive?.sizes ?? [:]) { a, _ in a }
             let going = Set(next.waiting.map(\.id))
-            next.biggest = Array(items.values.filter {
+            next.biggest = Array((Array(items.values) + (storage.archive?.items ?? [])).filter {
                 // Emails with documents attached are never deleted, so aren't offered
-                (sizes[$0.id] ?? 0) >= 1_000_000 && $0.row.reason != "attachment" && book.decisions[$0.address] != .keep
+                (sizes[$0.id] ?? 0) >= Self.bigEmail && $0.row.reason != "attachment" && book.decisions[$0.address] != .keep
                     && !inFlight.contains($0.id) && !handled.contains($0.id) && !going.contains($0.id)
             }.sorted { (sizes[$0.id]!, $0.id) > (sizes[$1.id]!, $1.id) }.prefix(100))
         }
@@ -179,7 +181,7 @@ extension ReviewService {
         try JSON.encoder().encode(book).write(to: files.senders, options: .atomic)
     }
 
-    private func edit(_ id: Int, _ change: (inout SenderAction) -> Void) throws {
+    func edit(_ id: Int, _ change: (inout SenderAction) -> Void) throws {
         guard let i = book.actions.firstIndex(where: { $0.id == id }) else { return }
         change(&book.actions[i])
         try saveBook()
@@ -359,7 +361,11 @@ extension ReviewService {
             movingID = id
             moving = "Moving \(uids.count.formatted()) to Trash"
             var moved = true
-            do { try await move(id, uids) } catch {
+            do {
+                let archived = uids.filter(Archive.isArchived)
+                if archived.count < uids.count { try await move(id, uids.filter { !Archive.isArchived($0) }) }
+                if !archived.isEmpty { try await moveArchived(id, archived, try mailbox()) }
+            } catch {
                 moved = false
                 try? edit(id) { $0.error = error.localizedDescription }
             }
@@ -398,8 +404,10 @@ extension ReviewService {
         let todo = uids.compactMap { items[$0] }
         var sent: [String] = []
         defer { for p in pages { countDeleted(p) } }
-        for i in stride(from: 0, to: todo.count, by: Mailbox.deleteBatch) {
-            let chunk = Array(todo[i..<min(i + Mailbox.deleteBatch, todo.count)])
+        // Big emails are held in memory a few at a time
+        let step = todo.contains { (storage?.sizes[$0.id] ?? 0) >= Self.bigEmail } ? Self.bigBatch : Mailbox.deleteBatch
+        for i in stride(from: 0, to: todo.count, by: step) {
+            let chunk = Array(todo[i..<min(i + step, todo.count)])
             var raw: [String: Data] = [:]
             for j in stride(from: 0, to: chunk.count, by: Mailbox.fetchBatch) {
                 let part = chunk[j..<min(j + Mailbox.fetchBatch, chunk.count)]
@@ -445,7 +453,8 @@ extension ReviewService {
         guard Set(a.moved.map(\.page)).allSatisfy({ batch($0)?.uidvalidity == nil || batch($0)?.uidvalidity == validity }) else {
             throw ReaperError("The mail server renumbered the INBOX. Restore these emails from Trash in your mail app.")
         }
-        let known = a.moved.filter { $0.trash != nil }
+        let archived = try await restoreArchived(id, a, box)
+        let known = a.moved.filter { $0.trash != nil && $0.folder == nil }
         var back: Set<String> = []
         for i in stride(from: 0, to: known.count, by: Mailbox.deleteBatch) {
             let chunk = known[i..<min(i + Mailbox.deleteBatch, known.count)]
@@ -472,8 +481,9 @@ extension ReviewService {
         guard left == 0 else {
             throw ReaperError("\(left.formatted()) emails couldn't be put back. Look for them in Trash in your mail app.")
         }
-        if !back.isEmpty { book.undoWorks = true }
+        if !back.isEmpty || archived { book.undoWorks = true }
         try markUndone(id)
+        if archived { await loadArchive(box) }  // they have new numbers
     }
 
     private func countDeleted(_ page: Int) {
@@ -513,8 +523,15 @@ extension ReviewService {
 
     /// Fetches one email to read, without marking it read.
     public func read(_ item: ReviewItem) async throws -> Email {
-        guard let raw = try await mailbox().fetch([item.id])[item.id] else {
-            throw ReaperError("This email is no longer in the INBOX")
+        let raw: Data?
+        if item.isArchived, let a = storage?.archive {
+            let uid = Archive.uid(item.id)
+            raw = try await mailbox().fetch([uid], in: a)[uid]
+        } else {
+            raw = try await mailbox().fetch([item.id])[item.id]
+        }
+        guard let raw else {
+            throw ReaperError("This email isn't there any more")
         }
         let e = Email(uid: item.id, raw: raw)
         guard e.sender == item.row.sender, e.subject == item.row.subject else {
