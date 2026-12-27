@@ -67,6 +67,13 @@ final class AppModel {
         let last = UserDefaults.standard.string(forKey: "account")
         selected = accounts.contains(last ?? "") ? last : accounts.first
         open()
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(1800))
+                guard let self else { return }
+                self.checkForNewMail()
+            }
+        }
     }
 
     var isMoving: Bool { services.values.contains { $0.moving != nil } }
@@ -94,6 +101,12 @@ final class AppModel {
             // One scan at a time: they'd share the on-device model
             if !services.values.contains(where: \.isBusy) { s.resumeScanning() }
         } catch { openError = error.localizedDescription }
+    }
+
+    /// Scans what arrived since, unless something is running or you paused.
+    private func checkForNewMail() {
+        guard !isWorking, let service else { return }
+        service.resumeScanning()
     }
 
     func attempt(_ work: () throws -> Void) {
@@ -140,12 +153,14 @@ enum Page: String, CaseIterable, Identifiable {
     case senders = "Senders"
     case decided = "Decided"
     case unsubscribe = "Unsubscribe"
+    case incoming = "Incoming"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .senders: "person.2"
         case .decided: "clock.arrow.circlepath"
         case .unsubscribe: "envelope.badge.shield.half.filled"
+        case .incoming: "chart.xyaxis.line"
         }
     }
 }
@@ -177,6 +192,7 @@ struct RootView: View {
                     case .senders: SendersView(service: service)
                     case .decided: DecidedView(service: service)
                     case .unsubscribe: UnsubscribeView(service: service)
+                    case .incoming: IncomingView(service: service)
                     }
                 }
                 .navigationSubtitle(service.email)

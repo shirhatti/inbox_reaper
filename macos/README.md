@@ -26,9 +26,19 @@ You decide by sender, over everything scanned so far. Decisions are kept in
 Undo moves emails from Trash back to the INBOX, where they get new numbers; the app
 confirms each delete until an undo has worked once on the account.
 
+Incoming charts how many emails arrive a day, how many are left after your deletes
+(both as 7-day averages), and the rate before and since the app began unsubscribing.
+
 Senders that only take unsubscribe emails get one over SMTP, with the account's own
 sign-in, when you click Send Email: one recipient, and the subject and text from their
-link. The app asks each time until you tell it not to.
+link. The app asks each time until you tell it not to,
+and always asks when the address may be a person's. It first checks DNS that the
+address's domain still takes mail, and doesn't send if not.
+
+With Always Do This on, new mail from senders you chose to delete goes to Trash by
+itself; the app looks for new mail every half hour while it's open. What Undo brings
+back stays. Old notices gathers delivery updates, statement notices and calendar
+reminders over 30 days old, to delete together.
 
 Deleting a sender's emails also unsubscribes you, 10 seconds later, when the newest
 deleted email has a one-click link (RFC 8058): a fixed POST to that https link, with no

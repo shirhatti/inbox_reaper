@@ -49,6 +49,8 @@ public struct Config: Codable, Sendable {
     public var paused: Bool?
     /// Unsubscribes from senders you delete unless false. Optional, as above.
     public var autoUnsubscribe: Bool?
+    /// Moves emails that your decisions cover to Trash as they arrive. Optional, as above.
+    public var autoDelete: Bool?
     /// You let the app send unsubscribe emails without asking. Optional, as above.
     public var sendsWithoutAsking: Bool?
     public var keywords: [String] = []

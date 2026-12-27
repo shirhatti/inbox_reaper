@@ -50,6 +50,7 @@ public final class ReviewService {
     var unsubscribing: Set<String> = []
     @ObservationIgnored var leaving: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var unsubscriber: @Sendable (String) async -> String = { await OneClick.send($0) }
+    @ObservationIgnored var takesMail: @Sendable (String) async -> Bool? = { await MailDomain.takesMail($0) }
     /// Time to undo a delete before its senders are told: that can't be taken back.
     @ObservationIgnored var grace: Duration = .seconds(10)
 
@@ -211,6 +212,7 @@ public final class ReviewService {
 
     /// Carries on where scanning left off, unless you paused it or never started.
     public func resumeScanning() {
+        deleteDecided()
         guard unscanned != nil, config.paused != true, scansByItself, !isBusy else { return }
         scanInBackground()
     }
@@ -347,6 +349,7 @@ public final class ReviewService {
             }
             load(id)
             settle()
+            deleteDecided()
             return "Found \(progress.deletes.formatted()) emails to delete out of \(uids.count.formatted())"
         } catch {
             if batch(id)?.status == .dryRun, batch(id)?.size == 0 {

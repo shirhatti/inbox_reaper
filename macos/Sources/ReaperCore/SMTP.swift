@@ -43,6 +43,22 @@ public struct UnsubscribeEmail: Sendable, Equatable {
         address.utf8.count <= 254 && !address.contains(where: \.isNewline) && plain.matches(address)
     }
 
+    private static let automatic = Rx(
+        #"unsub|leave|remov|opt-?out|bounce|request|sign-?off|list|reply|abuse|spam|fbl|[0-9a-f]{8}|(?:[0-9][^0-9@]*){5}@|^[^@]{25}"#)
+
+    /// The address isn't clearly a mailing system's, so somebody may read it.
+    func mayReachAPerson(sender: String) -> Bool {
+        to.lowercased() == sender.lowercased() || !Self.automatic.matches(to.lowercased())
+    }
+
+    public var domain: String { to.rpartition("@").1 }
+
+    /// Tracking addresses can be hundreds of characters long.
+    public var shortTo: String {
+        let name = to.rpartition("@").0
+        return name.count > 24 ? "\(name.prefix(16))…@\(domain)" : to
+    }
+
     func message(from: String, date: Date = Date()) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")

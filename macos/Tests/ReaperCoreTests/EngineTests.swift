@@ -19,6 +19,7 @@ private let mail: [Int: String] = [
     let box = server.mailbox
     let s = try ReviewService(email: "me@example.com", home: home, local: local, claudeKey: { nil }) { box }
     s.config.plan = plan
+    s.takesMail = { _ in true }
     return s
 }
 
@@ -123,6 +124,81 @@ private let mail: [Int: String] = [
         try s.applyEarlierDecisions()
         await s.wait()
         #expect(server.inbox.keys.sorted() == [12, 15] && s.pages[1].status == .done)
+    }
+
+    @Test func decidedSendersCanBeDeletedAutomatically() async throws {
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s, 3)
+        try s.decide(shop, .suggested)
+        await s.wait()
+        try await scan(s, 1)
+        #expect(server.inbox.keys.sorted() == [12, 14, 15, 16])
+        s.deletesByItself = true  // takes the one waiting
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 15, 16])
+        try await scan(s, 2)
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 15] && s.actions.count == 3)
+
+        try s.undo(3)
+        await s.wait()
+        #expect(server.inbox.count == 3 && s.board.waiting.count == 1)
+        s.deleteDecided()  // what you brought back stays
+        await s.wait()
+        #expect(server.inbox.count == 3 && s.actions.count == 3)
+        try s.applyEarlierDecisions()
+        await s.wait()
+        #expect(server.inbox.keys.sorted() == [12, 15])
+    }
+
+    @Test func incomingRateAveragesWholeDays() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let today = utc.startOfDay(for: now)
+        func at(_ daysAgo: Int) -> Date { today - Double(daysAgo) * 86400 + 60 }
+        // 2 a day for 40 days, 1 of them kept; then 1 a day for the last 8; and today's
+        var emails = (9...48).flatMap { [(date: at($0), stayed: true), (date: at($0), stayed: false)] }
+        emails += (1...8).map { (date: at($0), stayed: true) }
+        emails += [(date: at(0), stayed: true), (date: Date(timeIntervalSince1970: 0), stayed: true)]
+        let r = IncomingRate.build(emails, began: at(9), now: now, calendar: utc)
+        #expect(r.days.count == 42 && r.days.last!.date == today - 86400)
+        #expect(r.days[0].arrivedAverage == 2 && r.days[0].stayedAverage == 1)
+        #expect(r.days.last!.arrivedAverage == 1 && r.before == 2 && r.since == 1)
+        let early = IncomingRate.build(emails, began: at(3), now: now, calendar: utc)
+        #expect(early.since == nil && early.before != nil)
+        #expect(IncomingRate.build([], began: nil).days.isEmpty)
+    }
+
+    @Test func gathersOldNoticesOnly() async throws {
+        let f = ISO8601DateFormatter()
+        func item(_ subject: String, days: Double = 60, reason: String = "ai_classified") throws -> ReviewItem {
+            let date = f.string(from: Date() - days * 86400)
+            let json = #"{"uid":"1","operation":"keep","reason":"\#(reason)","date":"\#(date)","sender":"A <a@x.example>","subject":"\#(subject)"}"#
+            return ReviewItem.build([try JSON.decoder.decode(ReportRow.self, from: Data(json.utf8))], page: 1)[0]
+        }
+        for yes in ["Shipped: 1 Kitchen item", "Delivered 9 items: Eggs", "Your credit card statement is ready", "Your order has shipped!", "Notification: Flight @ Fri Sep 18"] {
+            #expect(try item(yes).isNotice, "\(yes)")
+        }
+        for no in ["Ordered 3 items: Lights", "Your refund is on hold", "Personal statement draft", "Mom - small update", "Payment is due"] {
+            #expect(try !item(no).isNotice, "\(no)")
+        }
+        #expect(try !item("Your order has shipped!", reason: "attachment").isNotice)
+
+        let server = try await FakeIMAP(mail)
+        let s = try service(server)
+        try await scan(s)
+        for (id, subject, days) in [("12", "Shipped: 1 item", 60.0), ("15", "Delivered: 1 item", 5)] {
+            s.items[id]!.row.subject = subject
+            s.items[id]!.row.date = Date() - days * 86400
+            s.items[id]!.isNotice = true
+        }
+        s.refresh()
+        #expect(s.board.notices.map(\.id) == ["12"])
+        try s.decideNotices(shown: s.board.notices, picked: [])
+        await s.wait()
+        #expect(s.board.notices.isEmpty && server.inbox.count == 6)
     }
 
     @Test func keepIsRememberedAndUndoable() async throws {
@@ -439,8 +515,19 @@ private let mail: [Int: String] = [
         await s.wait()
         #expect(state(s, shop) == .manual && smtp.lines.isEmpty && !s.sendsWithoutAsking)
 
-        smtp.refuse = "AUTH"
         let sender = try #require(s.unsubscribeSenders().first { $0.address == shop })
+        s.takesMail = { $0 == "shop.example" ? false : nil }
+        #expect(await s.startUnsubscribeEmail(sender) == false)
+        #expect(state(s, shop) == .failed("Couldn't send the email. shop.example no longer takes email."))
+        s.takesMail = { _ in nil }
+        #expect(await s.startUnsubscribeEmail(sender))
+        s.sendsWithoutAsking = true
+        #expect(await s.startUnsubscribeEmail(sender))  // "out@" may be a person
+        s.sendsWithoutAsking = false
+        await s.wait()
+        #expect(smtp.lines.isEmpty)
+
+        smtp.refuse = "AUTH"
         s.sendUnsubscribeEmail(sender)
         #expect(state(s, shop) == .sending)
         await s.wait()
@@ -474,6 +561,22 @@ private let mail: [Int: String] = [
         }
         let long = UnsubscribeEmail("mailto:a@x.example?subject=" + String(repeating: "x", count: 1900))!.message(from: "me@example.com")
         #expect(long.components(separatedBy: "\r\n").allSatisfy { $0.utf8.count < 998 })
+    }
+
+    @Test func knowsAutomaticAddresses() {
+        func person(_ to: String, _ sender: String = "news@x.example") -> Bool { UnsubscribeEmail("mailto:" + to)!.mayReachAPerson(sender: sender) }
+        for to in ["ccm-request@lists.example", "leave-fc3f1679706c@x.example", "spamproc-p04@us.fbl.en25.com", "rm-0bf4yzqxbfp5162auey3@x.example"] {
+            #expect(!person(to), "\(to)")
+        }
+        #expect(person("jane.smith@x.example") && person("Unsubscribe@x.example", "unsubscribe@x.example"))
+        #expect(UnsubscribeEmail("mailto:leave-0123456789abcdef0123456789@x.example")!.shortTo == "leave-0123456789…@x.example")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["REAPER_LIVE"] != nil))
+    func readsMailDomainsFromDNS() async {
+        #expect(await MailDomain.takesMail("gmail.com") == true)
+        #expect(await MailDomain.takesMail("example.com") == false)  // says it takes none
+        #expect(await MailDomain.takesMail("no-such-domain.invalid") == false)
     }
 
     /// Greets the real servers without signing in, so nothing can be sent.

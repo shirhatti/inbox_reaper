@@ -155,7 +155,7 @@ extension ReviewService {
 
     /// After a delete: unsubscribes from its senders, unless you undo it first.
     func unsubscribe(after id: Int) {
-        guard unsubscribesByItself, let a = book.actions.first(where: { $0.id == id }), !a.moved.isEmpty else { return }
+        guard unsubscribesByItself, let a = book.actions.first(where: { $0.id == id }), a.notices != true, !a.moved.isEmpty else { return }
         let moved = Set(a.moved.map(\.uid))
         let addresses = Set(Set(a.moved.map(\.page)).flatMap { rows($0, "deleted.jsonl") }
             .filter { moved.contains($0.uid) }.map { UnsubscribeSender.key($0.sender) })
@@ -173,8 +173,26 @@ extension ReviewService {
         set { config.sendsWithoutAsking = newValue }
     }
 
+    public func mayReachAPerson(_ s: UnsubscribeSender) -> Bool { s.email?.mayReachAPerson(sender: s.address) ?? true }
+
+    /// Checks the address, then sends unless it should ask you first; true if so.
+    /// An address that can't get mail is reported, and nothing is sent. One that
+    /// somebody may read always asks.
+    public func startUnsubscribeEmail(_ s: UnsubscribeSender) async -> Bool {
+        guard let mail = s.email, let link = s.mail, unsubscribing.insert(s.address).inserted else { return false }
+        let works = await takesMail(mail.domain)
+        if works == false {
+            record(s, UnsubscribeResult.notSent + "\(mail.domain) no longer takes email.", link)
+            return false
+        }
+        unsubscribing.remove(s.address)
+        if !sendsWithoutAsking || mayReachAPerson(s) { return true }
+        sendUnsubscribeEmail(s)
+        return false
+    }
+
     /// Sends the email the sender's own link asks for, from this account.
-    /// Only for a click, with your permission: see `sendsWithoutAsking`.
+    /// Only with your permission: see `startUnsubscribeEmail`.
     public func sendUnsubscribeEmail(_ s: UnsubscribeSender) {
         guard let mail = s.email, let link = s.mail, unsubscribing.insert(s.address).inserted else { return }
         let key = UUID()

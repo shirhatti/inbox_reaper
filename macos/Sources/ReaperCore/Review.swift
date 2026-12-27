@@ -72,6 +72,8 @@ public struct ReviewItem: Identifiable, Sendable {
     public var reason: String
     public var age: TimeInterval
     public var points: [RiskPoint] = []
+    /// Says something that stops mattering: shipped, a statement is ready, a calendar reminder.
+    public var isNotice = false
     public var id: String { row.uid }
     public var score: Int { points.reduce(0) { $0 + $1.points } }
     public var tier: Tier { score >= 3 ? .high : score >= 1 ? .medium : .low }
@@ -92,6 +94,9 @@ public struct ReviewItem: Identifiable, Sendable {
         ("social", #"comment|liked|connection|mention|tagged|follower|notification|invited you|shared"#),
         ("promotions", #"% off|sale\b|deal|free shipping|exclusive|save |discount|coupon|last chance|new arrivals|picks"#),
     ].map { ($0.0, Rx($0.1, ignoreCase: true)) }
+    private static let notice = Rx(
+        #"^(\S+ )?(shipped|delivered|out for delivery|now arriving|arriving)\b.{0,3}[:0-9]|^delivery (estimate )?update|^your .{0,90}\b(has shipped|shipped!?$|has been (shipped|delivered)|was delivered|is out for delivery|is on (its|the) way|has arrived)|^your .{0,60}statement\b.{0,25} is (now )?(available|ready)|^notification: .* @ "#,
+        ignoreCase: true)
     private static let sensitive: Set<String> = ["financial", "security", "records"]
     private static let automated = Rx(
         #"no[-_.]?reply|do[-_.]?not[-_.]?reply|news|notif|alert|info|hello|orders?|marketing|mail(er)?|updates?|bookings?|support|team|digest|promo|account|service"#,
@@ -108,6 +113,9 @@ public struct ReviewItem: Identifiable, Sendable {
         let display = (m?[1] ?? "").stripped
         name = display.isEmpty ? address : display
         category = Self.categories.first { $0.1.matches(row.subject) }?.0 ?? "other"
+        // Only what the AI or the trained rules kept: attachments and your own words are hard keeps
+        isNotice = !row.isDelete && ["ai_classified", "combiner"].contains(row.reason)
+            && Self.notice.matches(row.subject.split(whereSeparator: \.isWhitespace).joined(separator: " "))
         age = max(0, now.timeIntervalSince(row.date))
         reason =
             switch (row.aiModel, row.reason) {

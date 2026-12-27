@@ -49,6 +49,7 @@ struct UnsubscribeView: View {
                 Text("Undo within 10 seconds of the delete to stay subscribed. After that, Undo only brings the emails back.")
                     .font(.callout).foregroundStyle(.secondary)
                 Toggle("Send unsubscribe emails without asking me first", isOn: $service.sendsWithoutAsking)
+                    .help("Addresses that may belong to a person always ask")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -97,7 +98,7 @@ struct UnsubscribeView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { s in
-            Text("This sends an email from \(service.email) to \(s.email?.to ?? s.address), asking to unsubscribe. The wording comes from \(s.name)'s own unsubscribe link.\n\nSubject: \((s.email?.subject ?? "").prefix(80))")
+            Text("This sends an email from \(service.email) to \(s.email?.shortTo ?? s.address), asking to unsubscribe. \(service.mayReachAPerson(s) ? "This may be a real person's inbox, not an automatic unsubscribe address. " : "")The wording comes from \(s.name)'s own unsubscribe link.\n\nSubject: \((s.email?.subject ?? "").prefix(80))")
         }
         .dialogSuppressionToggle("Don't ask again for this account", isSuppressed: $remember)
     }
@@ -153,9 +154,9 @@ struct UnsubscribeView: View {
         } else if let mail = s.email {
             Button("Send Email") {
                 remember = false
-                if service.sendsWithoutAsking { service.sendUnsubscribeEmail(s) } else { asking = s }
+                Task { if await service.startUnsubscribeEmail(s) { asking = s } }
             }
-            .help("Sends an unsubscribe email to \(mail.to)")
+            .help("Sends an unsubscribe email to \(mail.shortTo)")
         }
     }
 }

@@ -19,6 +19,7 @@ struct SendersView: View {
     }
 
     static let oneOffs = "one-offs"
+    static let notices = "notices"
 
     @State private var scope = Scope.suggested
     @State private var search = ""
@@ -44,7 +45,7 @@ struct SendersView: View {
             VStack(spacing: 0) {
                 JobBanner(service: service)
                 status
-                if !service.board.waiting.isEmpty { waiting }
+                if !service.board.waiting.isEmpty || service.deletesByItself { waiting }
                 Divider()
             }
             .background(.background)
@@ -85,6 +86,9 @@ struct SendersView: View {
 
     private var oneOffs: [ReviewItem] { scope == .all ? [] : service.board.oneOffs.filter(matches) }
 
+    private var notices: [ReviewItem] { scope == .all ? [] : service.board.notices.filter(matches) }
+    private func tickedNotices(_ items: [ReviewItem]) -> Set<String> { Set(items.map(\.id).filter { ticks[$0] ?? true }) }
+
     private func ticked(_ g: SenderGroup) -> Set<String> {
         Set(g.items.map(\.id).filter { ticks[$0] ?? g.suggested.contains($0) })
     }
@@ -119,9 +123,16 @@ struct SendersView: View {
         }
     }
 
+    private func decideNotices(_ items: [ReviewItem]) {
+        let picked = tickedNotices(items)
+        confirm(picked.count) {
+            app.attempt { try service.decideNotices(shown: items, picked: picked) }
+        }
+    }
+
     /// Selects the row after this one, which is about to leave the list.
     private func advance(from id: String) {
-        let ids = senders.map(\.id) + (oneOffs.isEmpty ? [] : [Self.oneOffs])
+        let ids = (notices.isEmpty ? [] : [Self.notices]) + senders.map(\.id) + (oneOffs.isEmpty ? [] : [Self.oneOffs])
         guard let i = ids.firstIndex(of: id) else { return }
         selection = i + 1 < ids.count ? ids[i + 1] : i > 0 ? ids[i - 1] : nil
     }
@@ -183,24 +194,43 @@ struct SendersView: View {
 
     private var waiting: some View {
         let n = service.board.waiting.count
+        let auto = service.deletesByItself
         return Notice(
             icon: "arrow.uturn.right.circle",
-            text: "\(n.formatted()) more email\(n == 1 ? "" : "s") from senders you already chose to delete"
+            text: n == 0 ? "New mail from senders you chose to delete goes to Trash by itself"
+                : "\(n.formatted()) more email\(n == 1 ? "" : "s") from senders you already chose to delete"
         ) {
-            Button("Move to Trash") { confirm(n) { app.attempt { try service.applyEarlierDecisions() } } }
-                .disabled(service.moving != nil)
+            if n > 0 {
+                Button("Move to Trash") { confirm(n) { app.attempt { try service.applyEarlierDecisions() } } }
+                    .disabled(service.moving != nil)
+            }
+            if auto {
+                Button("Turn Off") { service.deletesByItself = false }
+            } else {
+                Button("Always Do This") { confirm(n) { service.deletesByItself = true } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(service.moving != nil)
+                    .help("Moves these to Trash now, and later ones as they arrive while the app is open")
+            }
         }
     }
 
     private func list(_ senders: [SenderGroup], _ oneOffs: [ReviewItem]) -> some View {
         List(selection: $selection) {
+            if !notices.isEmpty {
+                GroupRow(
+                    count: notices.count, title: "Old notices",
+                    note: "Delivery updates, statement notices and calendar reminders over 30 days old"
+                ).tag(Self.notices)
+            }
             ForEach(senders) { SenderRow(group: $0).tag($0.id) }
-            if !oneOffs.isEmpty { OneOffRow(items: oneOffs).tag(Self.oneOffs) }
+            if !oneOffs.isEmpty { GroupRow(
+                count: oneOffs.count, title: "One-off emails", note: "Senders with a single suggestion, to decide together").tag(Self.oneOffs) }
         }
         .listStyle(.inset)
         .focused($listFocused)
         .overlay {
-            if senders.isEmpty, oneOffs.isEmpty {
+            if senders.isEmpty, oneOffs.isEmpty, notices.isEmpty {
                 ContentUnavailableView(
                     search.isEmpty ? "All caught up" : "No matches", systemImage: search.isEmpty ? "checkmark.circle" : "magnifyingglass",
                     description: Text(search.isEmpty ? (service.unscanned == 0 ? "Every sender is decided." : service.isBusy ? "More suggestions appear as emails are scanned." : "Scan more emails to continue.") : "No sender or subject matches."))
@@ -228,6 +258,19 @@ struct SendersView: View {
                 }
                 Divider()
                 EmailList(suggested: oneOffs, ticked: picked, showSender: true, tick: { ticks[$0] = $1 }, read: { reading = $0 })
+            }
+        } else if selection == Self.notices, !notices.isEmpty {
+            let items = notices
+            let picked = tickedNotices(items)
+            VStack(spacing: 0) {
+                header("Old notices", "The statements and orders themselves stay on each company's website. Unticked emails stay, and nothing is unsubscribed.") {
+                    Button(picked.isEmpty ? "Keep All \(items.count.formatted())" : "Delete \(picked.count.formatted()) Ticked", role: picked.isEmpty ? nil : .destructive) {
+                        decideNotices(items)
+                    }
+                    .buttonStyle(.borderedProminent).tint(picked.isEmpty ? .accentColor : .red)
+                }
+                Divider()
+                EmailList(suggested: items, ticked: picked, showSender: true, tick: { ticks[$0] = $1 }, read: { reading = $0 })
             }
         } else if let g = senders.first(where: { $0.id == selection }) {
             let picked = ticked(g)
@@ -302,14 +345,16 @@ struct SenderRow: View {
     }
 }
 
-struct OneOffRow: View {
-    let items: [ReviewItem]
+struct GroupRow: View {
+    let count: Int
+    let title: String
+    let note: String
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Text(items.count.formatted()).font(.title3.weight(.semibold)).monospacedDigit().frame(minWidth: 38, alignment: .trailing)
+            Text(count.formatted()).font(.title3.weight(.semibold)).monospacedDigit().frame(minWidth: 38, alignment: .trailing)
             VStack(alignment: .leading, spacing: 2) {
-                Text("One-off emails").fontWeight(.medium)
-                Text("Senders with a single suggestion, to decide together").font(.callout).foregroundStyle(.secondary)
+                Text(title).fontWeight(.medium)
+                Text(note).font(.callout).foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 4)

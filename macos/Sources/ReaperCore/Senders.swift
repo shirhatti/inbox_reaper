@@ -27,6 +27,8 @@ public struct SenderAction: Codable, Sendable, Identifiable {
     public var moved: [Moved] = []
     var trashValidity: String?
     public var undone = false
+    /// Old notices, whose senders still have news for you: nothing is unsubscribed.
+    var notices: Bool?
     public var error: String?
 }
 
@@ -37,6 +39,8 @@ struct SenderBook: Codable, Sendable {
     var actions: [SenderAction] = []
     /// True once an undo has been seen to put emails back in this account's INBOX.
     var undoWorks = false
+    /// Emails an undo brought back, which only you delete again. Optional: older files lack it.
+    var returned: Set<String>?
 }
 
 public struct SenderGroup: Identifiable, Sendable {
@@ -54,6 +58,8 @@ public struct SenderBoard: Sendable {
     public var senders: [SenderGroup] = []
     /// The suggested email of each sender that has just one.
     public var oneOffs: [ReviewItem] = []
+    /// Delivery updates, statement notices and calendar reminders over 30 days old.
+    public var notices: [ReviewItem] = []
     /// Emails your earlier decisions cover that haven't been moved yet.
     public var waiting: [ReviewItem] = []
     public var suggestions = 0
@@ -88,11 +94,13 @@ extension ReviewService {
     func refresh() {
         let inReview = Set(state.batches.filter { $0.status == .ready }.map(\.id))
         let handled = handled
+        let old = Date() - 30 * 86400
         var groups: [String: SenderGroup] = [:]
         var next = SenderBoard()
         for i in items.values where !inFlight.contains(i.id) {
             let open = !handled.contains(i.id)
             let suggested = open && i.row.isDelete && inReview.contains(i.page)
+            if open, i.isNotice, i.row.date < old, ![.keep, .everything].contains(book.decisions[i.address]) { next.notices.append(i) }
             switch book.decisions[i.address] {
             case .keep: break
             case .everything: if open { next.waiting.append(i) }
@@ -115,6 +123,7 @@ extension ReviewService {
         }
         next.oneOffs = next.senders.filter { $0.suggested.count == 1 }
             .flatMap { g in g.items.filter { g.suggested.contains($0.id) } }.sorted(by: newest)
+        next.notices.sort(by: newest)
         next.suggestions = next.senders.reduce(0) { $0 + $1.suggested.count }
         board = next
     }
@@ -172,11 +181,40 @@ extension ReviewService {
                 spared: Array(ids.subtracting(chosen))), chosen)
     }
 
-    /// Moves the emails that decisions you made earlier cover.
-    public func applyEarlierDecisions() throws {
-        guard !board.waiting.isEmpty else { return }
+    /// Deletes the picked old notices and keeps the rest. Decides nothing about
+    /// later emails, and unsubscribes from nothing.
+    public func decideNotices(shown: [ReviewItem], picked: Set<String>) throws {
+        let ids = Set(shown.map(\.id)).intersection(board.notices.map(\.id))
+        let chosen = ids.intersection(picked)
+        guard !ids.isEmpty else { return }
         try add(
-            SenderAction(id: 0, name: "Senders you already decided", choice: .suggested), Set(board.waiting.map(\.id)))
+            SenderAction(
+                id: 0, name: "Old notices", choice: chosen.isEmpty ? .keep : .suggested,
+                spared: Array(ids.subtracting(chosen)), notices: true), chosen)
+    }
+
+    /// Moves the emails that decisions you made earlier cover.
+    public func applyEarlierDecisions() throws { try apply(board.waiting) }
+
+    private func apply(_ emails: [ReviewItem]) throws {
+        guard !emails.isEmpty else { return }
+        try add(SenderAction(id: 0, name: "Senders you already decided", choice: .suggested), Set(emails.map(\.id)))
+    }
+
+    /// Whether emails your decisions cover go to Trash as they're scanned. Off
+    /// until you turn it on, which also moves those waiting now.
+    public var deletesByItself: Bool {
+        get { config.autoDelete == true }
+        set {
+            config.autoDelete = newValue
+            deleteDecided()
+        }
+    }
+
+    /// Leaves out what an undo brought back: deleting that again is up to you.
+    func deleteDecided() {
+        guard deletesByItself, moving == nil, ops.isEmpty else { return }
+        try? apply(board.waiting.filter { book.returned?.contains($0.id) != true })
     }
 
     private func add(_ new: SenderAction, _ uids: Set<String>) throws {
@@ -214,6 +252,7 @@ extension ReviewService {
         ops.removeAll {
             guard case .move(id, let uids) = $0 else { return false }
             inFlight.subtract(uids)
+            book.returned = (book.returned ?? []).union(uids)
             return true
         }
         if a.moved.isEmpty, movingID != id { try markUndone(id) } else { enqueue(.restore(id)) }
@@ -348,6 +387,7 @@ extension ReviewService {
                 try editLines(page, "deleted.jsonl") { names[$0.uid] == nil ? $0 : nil }
                 try edit(id) { $0.moved.removeAll { names[$0.uid] != nil && $0.page == page } }
                 back.formUnion(names.values)
+                book.returned = (book.returned ?? []).union(names.values)
                 load(page)
                 countDeleted(page)
             }
